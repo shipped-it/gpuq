@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" font-family="Inter, Helvetica, Arial, sans-serif">
-  <!-- Social preview for github.com/elektricM/gpuq. Render: rsvg-convert -o social-preview.png social-preview.svg -->
+  <!-- Social preview for github.com/spunwave/gpuq. Render: rsvg-convert -o social-preview.png social-preview.svg -->
   <defs>
     <marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#4a4a4a"/></marker>
     <filter id="sh" x="-10%" y="-10%" width="130%" height="140%"><feOffset dx="6" dy="6" in="SourceAlpha"/><feComponentTransfer><feFuncA type="linear" slope="1"/></feComponentTransfer><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter>
@@ -9,7 +9,7 @@
   <!-- Name and problem -->
   <g filter="url(#sh)"><rect x="80" y="60" width="292" height="132" rx="24" fill="#1f1f1f" stroke="#1f1f1f" stroke-width="4"/></g>
   <text x="226" y="160" text-anchor="middle" font-size="104" font-weight="800" fill="#ffd400">gpuq</text>
-  <text x="1200" y="134" text-anchor="end" font-size="24" font-weight="600" fill="#4a4a4a">github.com/elektricM/gpuq</text>
+  <text x="1200" y="134" text-anchor="end" font-size="24" font-weight="600" fill="#4a4a4a">github.com/spunwave/gpuq</text>
   <text x="80" y="268" font-size="54" font-weight="800" fill="#1f1f1f">Stop "CUDA out of memory"</text>
   <text x="80" y="320" font-size="32" font-weight="500" fill="#4a4a4a">when Ollama, ComfyUI and your jobs share a GPU.</text>
 

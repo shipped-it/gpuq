@@ -1,6 +1,6 @@
 [Unit]
 Description=gpuq GPU scheduler
-Documentation=https://github.com/elektricM/gpuq
+Documentation=https://github.com/spunwave/gpuq
 After=network.target
 # If gpuq fronts llama-swap, start it after the backend is up:
 #Wants=llama-swap.service

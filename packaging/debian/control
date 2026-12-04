@@ -6,9 +6,9 @@ Build-Depends: debhelper-compat (= 13),
                cargo-1.85,
                rustc-1.85
 Standards-Version: 4.6.2
-Homepage: https://github.com/elektricM/gpuq
-Vcs-Browser: https://github.com/elektricM/gpuq
-Vcs-Git: https://github.com/elektricM/gpuq.git
+Homepage: https://github.com/spunwave/gpuq
+Vcs-Browser: https://github.com/spunwave/gpuq
+Vcs-Git: https://github.com/spunwave/gpuq.git
 Rules-Requires-Root: no
 
 Package: gpuq

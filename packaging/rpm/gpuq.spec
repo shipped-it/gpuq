@@ -13,7 +13,7 @@ Release:        1%{?dist}
 Summary:        GPU scheduler for Linux
 # gpuq is GPL-3.0-or-later; the rest covers the vendored crates linked into the binary.
 License:        GPL-3.0-or-later AND Apache-2.0 AND BSD-3-Clause AND CDLA-Permissive-2.0 AND ISC AND MIT AND Unicode-3.0 AND (Apache-2.0 OR BSL-1.0) AND (Apache-2.0 OR MIT) AND (Apache-2.0 OR ISC OR MIT) AND (MIT OR Unlicense)
-URL:            https://github.com/elektricM/gpuq
+URL:            https://github.com/spunwave/gpuq
 Source0:        %{url}/archive/refs/tags/v%{version}/%{name}-%{version}.tar.gz
 Source1:        %{url}/releases/download/v%{version}/%{name}-%{version}-vendor.tar.xz
 

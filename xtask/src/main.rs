@@ -121,7 +121,7 @@ and \fBGPUQ_CARD\fR, the card they got.
 .SH EXIT STATUS
 The client commands exit with 69 when the daemon does not answer.
 .SH SEE ALSO
-Configuration reference and integration guides: https://github.com/elektricM/gpuq
+Configuration reference and integration guides: https://github.com/spunwave/gpuq
 "#;
 
 const SUB_EXTRA: &str = r#".SH SEE ALSO

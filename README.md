@@ -1,6 +1,6 @@
 # gpuq
 
-[![CI status](https://github.com/elektricM/gpuq/actions/workflows/ci.yml/badge.svg)](https://github.com/elektricM/gpuq/actions/workflows/ci.yml)
+[![CI status](https://github.com/spunwave/gpuq/actions/workflows/ci.yml/badge.svg)](https://github.com/spunwave/gpuq/actions/workflows/ci.yml)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 
 gpuq lets several programs share your GPUs without running out of VRAM: it queues jobs,
@@ -38,7 +38,7 @@ GPUs.
 ## Quick start
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/elektricM/gpuq/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/spunwave/gpuq/main/install.sh | sh
 mkdir -p ~/.config/gpuq
 printf '[llm]\nbackend = "none"\n' > ~/.config/gpuq/config.toml
 gpuq check-config        # lists the GPUs gpuq found
@@ -101,12 +101,12 @@ Ollama, Open WebUI and ComfyUI ([examples/compose](examples/compose/)).
 ## Installation
 
 Static binaries for x86_64 and aarch64, and `.deb` and `.rpm` packages, are available on the
-[releases page](https://github.com/elektricM/gpuq/releases/latest). `install.sh` downloads the
+[releases page](https://github.com/spunwave/gpuq/releases/latest). `install.sh` downloads the
 binary for your machine, checks it against the release's `SHA256SUMS` and installs it to
 `~/.local/bin`, or to `/usr/local/bin` with `--system`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/elektricM/gpuq/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/spunwave/gpuq/main/install.sh | sh
 ```
 
 Building from source requires Rust 1.80 or later:

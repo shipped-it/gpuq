@@ -225,7 +225,7 @@ function s6(t) {   // end card
   s += g(text(560, 300, 'Stop CUDA out of memory when Ollama,', { size: 36, weight: 700 }) + text(560, 346, 'ComfyUI and your jobs share a GPU.', { size: 36, weight: 700 }), { op: kp, ty: L(18, 0, kp) });
   s += g(`<g filter="url(#sh)"><rect x="330" y="386" width="460" height="80" rx="18" fill="#ffffff" stroke="${C.ink}" stroke-width="4"/></g>` + text(560, 438, 'cargo install gpuq', { size: 36, weight: 700, font: MONO }),
          { op: kc * 2, s: L(.85, 1, kc), cx: 560, cy: 426 });
-  s += g(text(560, 530, 'github.com/elektricM/gpuq', { size: 32, weight: 700, fill: C.muted }), { op: ku, ty: L(14, 0, ku) });
+  s += g(text(560, 530, 'github.com/spunwave/gpuq', { size: 32, weight: 700, fill: C.muted }), { op: ku, ty: L(14, 0, ku) });
   return s;
 }
 

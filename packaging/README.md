@@ -116,8 +116,8 @@ cd home:<user>
 osc mkpac gpuq
 cd gpuq
 cp ../../packaging/rpm/gpuq.spec .
-curl -L -o gpuq-0.4.1.tar.gz https://github.com/elektricM/gpuq/archive/refs/tags/v0.4.1.tar.gz
-curl -LO https://github.com/elektricM/gpuq/releases/download/v0.4.1/gpuq-0.4.1-vendor.tar.xz
+curl -L -o gpuq-0.4.1.tar.gz https://github.com/spunwave/gpuq/archive/refs/tags/v0.4.1.tar.gz
+curl -LO https://github.com/spunwave/gpuq/releases/download/v0.4.1/gpuq-0.4.1-vendor.tar.xz
 osc add gpuq.spec gpuq-0.4.1.tar.gz gpuq-0.4.1-vendor.tar.xz
 osc build openSUSE_Tumbleweed x86_64   # local test build
 osc commit -m "Update to 0.4.1"
@@ -137,8 +137,8 @@ builders have no network, so the vendored crates are shipped as a second orig ta
 
 ```sh
 sudo apt install devscripts debhelper dput
-curl -LO https://github.com/elektricM/gpuq/archive/refs/tags/v0.4.1.tar.gz
-curl -LO https://github.com/elektricM/gpuq/releases/download/v0.4.1/gpuq-0.4.1-vendor.tar.xz
+curl -LO https://github.com/spunwave/gpuq/archive/refs/tags/v0.4.1.tar.gz
+curl -LO https://github.com/spunwave/gpuq/releases/download/v0.4.1/gpuq-0.4.1-vendor.tar.xz
 mv v0.4.1.tar.gz gpuq_0.4.1.orig.tar.gz
 mv gpuq-0.4.1-vendor.tar.xz gpuq_0.4.1.orig-vendor.tar.xz
 tar -xzf gpuq_0.4.1.orig.tar.gz

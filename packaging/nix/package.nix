@@ -12,7 +12,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
   version = "0.4.1";
 
   src = fetchFromGitHub {
-    owner = "elektricM";
+    owner = "spunwave";
     repo = "gpuq";
     tag = "v${finalAttrs.version}";
     hash = "sha256-VbiAO1BDgvwS+bjxCrWxPjRXNwWL2YLtUgtuDagybWM=";
@@ -39,8 +39,8 @@ rustPlatform.buildRustPackage (finalAttrs: {
 
   meta = {
     description = "GPU scheduler for Linux";
-    homepage = "https://github.com/elektricM/gpuq";
-    changelog = "https://github.com/elektricM/gpuq/blob/v${finalAttrs.version}/CHANGELOG.md";
+    homepage = "https://github.com/spunwave/gpuq";
+    changelog = "https://github.com/spunwave/gpuq/blob/v${finalAttrs.version}/CHANGELOG.md";
     license = lib.licenses.gpl3Plus;
     maintainers = with lib.maintainers; [ ];
     mainProgram = "gpuq";

@@ -1,8 +1,8 @@
 #!/bin/sh
 # Install the gpuq binary from a GitHub release.
 #
-#   curl -fsSL https://raw.githubusercontent.com/elektricM/gpuq/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/elektricM/gpuq/main/install.sh | sh -s -- --system
+#   curl -fsSL https://raw.githubusercontent.com/spunwave/gpuq/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/spunwave/gpuq/main/install.sh | sh -s -- --system
 #
 # Options:
 #   --system         install to /usr/local/bin, with sudo when not root
@@ -14,7 +14,7 @@
 # the systemd unit and example configs are in the tarball, see the README.
 set -eu
 
-repo=elektricM/gpuq
+repo=spunwave/gpuq
 bindir="${HOME:-}/.local/bin"
 version=
 sudo=

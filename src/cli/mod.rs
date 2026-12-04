@@ -46,7 +46,7 @@ Environment:\n  \
 GPUQ_API    address of the control API, used by the client commands\n  \
 GPUQ_LOG    log filter for the daemon, e.g. debug or gpuq=trace (RUST_LOG also works)\n\n\
 Jobs started by `gpuq run` get GPUQ_LEASE_ID, GPUQ_YIELD_FILE and GPUQ_CARD.\n\n\
-Documentation: https://github.com/elektricM/gpuq"
+Documentation: https://github.com/spunwave/gpuq"
 )]
 struct Cli {
     /// Address of the gpuq control API (default: $GPUQ_API, else 127.0.0.1:9390).

@@ -1,6 +1,6 @@
 [Unit]
 Description=gpuq GPU scheduler (user instance)
-Documentation=https://github.com/elektricM/gpuq
+Documentation=https://github.com/spunwave/gpuq
 After=network.target
 
 [Service]
