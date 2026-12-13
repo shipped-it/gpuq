@@ -22,14 +22,18 @@ const READOPT_EVERY: Duration = Duration::from_secs(2);
 
 #[derive(Args)]
 pub struct RunArgs {
-    /// Priority class from gpuq's [classes] table.
-    #[arg(long, default_value = "batch")]
-    class: String,
-    /// VRAM to reserve, e.g. 8G, 3000M or all.
-    #[arg(long, default_value = "all")]
-    vram: String,
-    /// Lease name shown in `gpuq status` (default: the command's basename).
+    /// Profile from gpuq's config (`gpuq check-config` lists them). Default: batch.
+    #[arg(long, value_name = "PROFILE")]
+    profile: Option<String>,
+    /// Deprecated name of --profile.
+    #[arg(long, value_name = "CLASS", conflicts_with = "profile", hide_short_help = true)]
+    class: Option<String>,
+    /// VRAM to reserve, e.g. 8G, 3000M or all. Default: the profile's vram, else all.
     #[arg(long)]
+    vram: Option<String>,
+    /// Free text shown in `gpuq status` and the log (default: the command's basename).
+    /// Drives no behaviour.
+    #[arg(long, visible_alias = "label")]
     name: Option<String>,
     /// Signal the job when something more important needs the card.
     #[arg(long)]
@@ -55,14 +59,17 @@ pub struct RunArgs {
 
 #[derive(Args)]
 pub struct HoldArgs {
-    /// Priority class from gpuq's [classes] table.
-    #[arg(long, default_value = "batch")]
-    class: String,
-    /// VRAM to reserve, e.g. 8G, 3000M or all.
-    #[arg(long, default_value = "all")]
-    vram: String,
-    /// Lease name shown in `gpuq status`.
-    #[arg(long, default_value = "manual")]
+    /// Profile from gpuq's config (`gpuq check-config` lists them). Default: batch.
+    #[arg(long, value_name = "PROFILE")]
+    profile: Option<String>,
+    /// Deprecated name of --profile.
+    #[arg(long, value_name = "CLASS", conflicts_with = "profile", hide_short_help = true)]
+    class: Option<String>,
+    /// VRAM to reserve, e.g. 8G, 3000M or all. Default: the profile's vram, else all.
+    #[arg(long)]
+    vram: Option<String>,
+    /// Free text shown in `gpuq status` and the log. Drives no behaviour.
+    #[arg(long, visible_alias = "label", default_value = "manual")]
     name: String,
     /// Card to hold: a name from `gpuq status`, a comma list, `all` or `any`. Default: any
     /// card with room.
@@ -240,25 +247,35 @@ async fn yield_of(session: &mut Option<Session>) {
     }
 }
 
+/// `--profile P` sends `profile`; the deprecated `--class C` sends `class`, so the daemon
+/// can log who still uses it. Neither: the daemon's default (batch).
 fn lease_body(
-    class: &str,
-    vram: &str,
+    profile: Option<&str>,
+    class: Option<&str>,
+    vram: Option<&str>,
     name: &str,
-    yieldable: bool,
+    yieldable: Option<bool>,
     card: Option<&str>,
     count: Option<usize>,
 ) -> Result<Value, String> {
-    let vram = parse_vram(vram)?;
     if let Some(card) = card {
         crate::arbiter::CardSel::parse(card).map_err(|e| format!("--card: {e}"))?;
     }
     let mut body = json!({
-        "class": class,
-        "vram_mib": vram_mib_json(vram),
-        "yieldable": yieldable,
         "name": name,
         "pid": std::process::id(),
     });
+    if let Some(v) = vram {
+        body["vram_mib"] = json!(vram_mib_json(parse_vram(v)?));
+    }
+    if let Some(y) = yieldable {
+        body["yieldable"] = json!(y);
+    }
+    match (profile, class) {
+        (Some(p), _) => body["profile"] = json!(p),
+        (None, Some(c)) => body["class"] = json!(c),
+        (None, None) => {}
+    }
     if let Some(card) = card {
         body["card"] = json!(card);
     }
@@ -328,10 +345,11 @@ pub async fn run(addr: &str, a: RunArgs) -> ExitCode {
             .map_or_else(|| program.clone(), |n| n.to_string_lossy().into_owned())
     });
     let body = match lease_body(
-        &a.class,
-        &a.vram,
+        a.profile.as_deref(),
+        a.class.as_deref(),
+        a.vram.as_deref(),
         &name,
-        a.yieldable,
+        a.yieldable.then_some(true),
         a.card.as_deref(),
         a.cards,
     ) {
@@ -439,10 +457,11 @@ pub async fn run(addr: &str, a: RunArgs) -> ExitCode {
 
 pub async fn hold(addr: &str, a: HoldArgs) -> ExitCode {
     let body = match lease_body(
-        &a.class,
-        &a.vram,
+        a.profile.as_deref(),
+        a.class.as_deref(),
+        a.vram.as_deref(),
         &a.name,
-        false,
+        Some(false), // a hold cannot stop at a safe point
         a.card.as_deref(),
         a.cards,
     ) {

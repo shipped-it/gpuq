@@ -9,6 +9,7 @@
 mod card;
 mod desktop;
 mod immich;
+mod profile;
 mod service;
 mod vram;
 
@@ -19,12 +20,13 @@ use std::time::Duration;
 
 use serde::{Deserialize, Deserializer};
 
-use crate::arbiter::{ClassTuning, Classes, LlmPlan, Settings, Tuning};
+use crate::arbiter::{ClassTuning, Classes, LlmPlan, Profile, Settings, Tuning};
 use crate::Mib;
 
 pub use card::{default_env_vars, CardList, CardSpec, GpuCard};
 pub use desktop::{Desktop, Offload, Policy as DesktopPolicy};
 pub use immich::Immich;
+pub use profile::{parse_duration, ProfileCfg};
 pub use service::{Flavor, Service, ServiceGate, ServiceKind, ServiceSpec};
 pub use vram::{parse_vram, VramParseError};
 
@@ -82,6 +84,8 @@ pub struct Config {
     /// Priority classes, lower number = more important. User keys merge into the defaults.
     #[serde(deserialize_with = "merge_classes")]
     pub classes: BTreeMap<String, u32>,
+    /// Explicit behaviour per profile (class), `[profile.<name>]`.
+    pub profile: BTreeMap<String, ProfileCfg>,
     pub run: Run,
     /// Managed GPU services, one `[[service]]` table each.
     pub service: Vec<Service>,
@@ -100,6 +104,7 @@ impl Default for Config {
             hooks: Hooks::default(),
             llm: Llm::default(),
             classes: default_classes(),
+            profile: BTreeMap::new(),
             run: Run::default(),
             service: Vec::new(),
             immich: None,
@@ -500,14 +505,15 @@ impl Config {
     /// Durations cannot be negative or non-finite here: parsing already refuses them.
     pub fn validate(&self) -> Vec<String> {
         let mut p = Vec::new();
-        let classes = &self.classes;
+        let classes = &self.profile_priorities();
         if !classes.contains_key("llm") {
             p.push("[classes] must define an \"llm\" class".to_string());
         }
+        p.extend(self.profile_problems());
         let mut need_class = |what: String, class: &str| {
             if !classes.contains_key(class) {
                 p.push(format!(
-                    "{what} uses unknown class {class:?}; define it in [classes]"
+                    "{what} uses unknown class {class:?}; define it in [classes] or [profile.{class}]"
                 ));
             }
         };
@@ -641,10 +647,87 @@ impl Config {
     }
 
     /// Scheduler settings for the arbiter.
-    pub fn arbiter_settings(&self) -> Settings {
+    /// Every profile name with its priority: `[classes]` plus `[profile.*]`, a profile's
+    /// own `priority` winning.
+    pub fn profile_priorities(&self) -> BTreeMap<String, u32> {
         let mut prio = self.classes.clone();
+        for (name, p) in &self.profile {
+            if let Some(v) = p.priority {
+                prio.insert(name.clone(), v);
+            }
+        }
+        prio
+    }
+
+    fn profile_problems(&self) -> Vec<String> {
+        let mut p = Vec::new();
+        let prio = self.profile_priorities();
+        let mut seen_alias: BTreeMap<&str, &str> = BTreeMap::new();
+        for (name, cfg) in &self.profile {
+            if !prio.contains_key(name) {
+                p.push(format!(
+                    "profile.{name}: needs a priority (it is not a class in [classes])"
+                ));
+            }
+            if let Err(e) = cfg.vram_default() {
+                p.push(format!("profile.{name}: vram: {e}"));
+            }
+            for t in &cfg.preempts {
+                if t != "llm" && !prio.contains_key(t) {
+                    p.push(format!("profile.{name}: preempts unknown profile {t:?}"));
+                }
+            }
+            if cfg.exclusive && cfg.yieldable == Some(true) {
+                p.push(format!("profile.{name}: an exclusive profile cannot be yieldable"));
+            }
+            for a in &cfg.aliases {
+                if prio.contains_key(a) {
+                    p.push(format!(
+                        "profile.{name}: alias {a:?} is also a class or profile; remove it from [classes]"
+                    ));
+                }
+                if let Some(other) = seen_alias.insert(a, name) {
+                    p.push(format!("alias {a:?} is used by profile.{other} and profile.{name}"));
+                }
+            }
+        }
+        p
+    }
+
+    /// The profiles the arbiter schedules by.
+    pub fn classes(&self) -> Classes {
+        let mut prio = self.profile_priorities();
         prio.entry("llm".into()).or_insert(1);
-        let classes = Classes::new(prio).expect("llm class inserted above");
+        let mut profiles = BTreeMap::new();
+        let mut aliases = BTreeMap::new();
+        for (name, &v) in &prio {
+            let mut prof = Profile {
+                prio: v,
+                ..Profile::default()
+            };
+            if let Some(c) = self.profile.get(name) {
+                prof.idle = c.wait_for_llm_idle.unwrap_or_default();
+                prof.max_wait = c.max_wait;
+                prof.preempts = c.preempts.clone();
+                prof.yieldable = c.yieldable;
+                prof.vram = c.vram_default().ok().flatten();
+                prof.exclusive = c.exclusive;
+                for a in &c.aliases {
+                    if !prio.contains_key(a) {
+                        aliases.insert(a.clone(), name.clone());
+                    }
+                }
+            }
+            profiles.insert(name.clone(), prof);
+        }
+        let mut classes =
+            Classes::with_profiles(profiles, aliases).expect("llm inserted, aliases checked");
+        classes.apply_idle_wait_classes(&self.llm.idle_wait_classes);
+        classes
+    }
+
+    pub fn arbiter_settings(&self) -> Settings {
+        let classes = self.classes();
         let l = &self.llm;
         let tuning = Tuning {
             idle: l.idle,
@@ -734,10 +817,57 @@ impl Config {
         }
         let _ = writeln!(s, "api: {}:{}", self.api.host, self.api.port);
         self.describe_cards(&mut s, found);
-        let mut ordered: Vec<_> = self.classes.iter().collect();
+        let prio = self.profile_priorities();
+        let mut ordered: Vec<_> = prio.iter().collect();
         ordered.sort_by_key(|(n, p)| (**p, n.as_str()));
         let list: Vec<String> = ordered.iter().map(|(n, p)| format!("{n}={p}")).collect();
         let _ = writeln!(s, "classes (most important first): {}", list.join(", "));
+        let classes = self.classes();
+        let _ = writeln!(s, "profiles:");
+        for (n, _) in &ordered {
+            let Some(p) = classes.profile(n) else { continue };
+            let mut f = vec![format!("priority {}", p.prio)];
+            let idle = match p.idle {
+                crate::arbiter::IdleWait::Auto if p.prio > classes.llm() => "gap".to_string(),
+                crate::arbiter::IdleWait::Auto => "none".to_string(),
+                crate::arbiter::IdleWait::Idle => format!("idle ({}s)", self.llm.idle.as_secs_f64()),
+                other => other.to_string(),
+            };
+            if n.as_str() != "llm" {
+                f.push(format!("waits for LLM idle: {idle}"));
+            }
+            if let Some(m) = p.max_wait {
+                f.push(format!("max_wait {}s", m.as_secs_f64()));
+            }
+            if !p.preempts.is_empty() {
+                f.push(format!("preempts {}", p.preempts.join(",")));
+            }
+            if let Some(y) = p.yieldable {
+                f.push(format!("yieldable {y}"));
+            }
+            match p.vram {
+                Some(crate::arbiter::ProfileVram::Declared(v)) => f.push(format!("vram {v}")),
+                Some(crate::arbiter::ProfileVram::Measure) => f.push("vram measure".into()),
+                None => {}
+            }
+            if p.exclusive {
+                f.push("exclusive".into());
+            }
+            let al: Vec<&str> = classes.aliases().filter(|(_, t)| t == n).map(|(a, _)| a).collect();
+            if !al.is_empty() {
+                f.push(format!("deprecated aliases {}", al.join(",")));
+            }
+            let _ = writeln!(s, "  {n}: {}", f.join(", "));
+        }
+        if !self.llm.model_classes.is_empty() {
+            let m: Vec<String> = self
+                .llm
+                .model_classes
+                .iter()
+                .map(|(m, c)| format!("{m} -> {c}"))
+                .collect();
+            let _ = writeln!(s, "llm model classes: {}", m.join(", "));
+        }
         let _ = writeln!(s, "run: yield signal {}", self.run.yield_signal);
         if self.service.is_empty() {
             let _ = writeln!(s, "services: none");

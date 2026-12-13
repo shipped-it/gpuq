@@ -7,8 +7,8 @@
 //! gpuq daemon [-c config] [-v]
 //! gpuq check-config [-c config] [--strict]
 //! gpuq status [--json]
-//! gpuq run [--class C] [--vram 8G|all] [--card NAME|LIST|all|any | --cards N] [--yieldable] [--fallback] [--name N] -- cmd ...
-//! gpuq hold [--class C] [--vram all] [--card NAME|LIST|all|any | --cards N] [--name N]
+//! gpuq run [--profile P] [--label TEXT] [--vram 8G|all] [--card NAME|LIST|all|any | --cards N] [--yieldable] [--fallback] [--name N] -- cmd ...
+//! gpuq hold [--profile P] [--label TEXT] [--vram all] [--card NAME|LIST|all|any | --cards N] [--name N]
 //! gpuq desktop [status [--json] | release [--force] | restore [--hold SECS]]
 //! ```
 //!

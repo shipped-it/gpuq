@@ -44,7 +44,7 @@ use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{interval_at, Instant, MissedTickBehavior};
 
-use crate::arbiter::{CardSel, Handle, LeaseRequest, Vram};
+use crate::arbiter::{CardSel, Classes, Handle, LeaseRequest, ProfileVram, Vram};
 
 /// Default gap between keepalive pings on a lease stream.
 pub const PING_INTERVAL: Duration = Duration::from_secs(15);
@@ -254,20 +254,14 @@ impl Api {
             Ok(c) => c.to_bytes(),
             Err(e) => return bad(e.to_string()),
         };
-        let lease_req = match parse_lease_request(&raw) {
+        let raw_req = match parse_lease_request(&raw) {
             Ok(r) => r,
             Err(e) => return bad(e),
         };
-        let classes = self.arbiter.classes();
-        if !classes.contains(&lease_req.class) {
-            let mut known: Vec<&str> = classes.names().collect();
-            known.sort_by_key(|n| (classes.job_prio(n), *n));
-            return json_resp(
-                StatusCode::BAD_REQUEST,
-                json!({"error": format!(
-                    "unknown class '{}'; known: {}", lease_req.class, known.join(", "))}),
-            );
-        }
+        let lease_req = match resolve_profile(self.arbiter.classes(), raw_req) {
+            Ok(r) => r,
+            Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({ "error": e })),
+        };
         if let Err(e) = self.arbiter.check_card(&lease_req.card) {
             return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()}));
         }
@@ -292,21 +286,43 @@ impl Api {
     }
 }
 
-fn parse_lease_request(raw: &[u8]) -> Result<LeaseRequest, String> {
+/// A lease request as sent, before its profile is resolved.
+struct RawLease {
+    req: LeaseRequest,
+    /// The name came in the deprecated `class` field.
+    via_class: bool,
+    /// Not given: the profile's default applies.
+    yieldable: Option<bool>,
+    vram: Option<Vram>,
+}
+
+/// `profile` (or the older `class`; default batch), `label` (or `name`), `vram`/`vram_mib`,
+/// `yieldable`, `pid`, `resume_id` and the card fields.
+fn parse_lease_request(raw: &[u8]) -> Result<RawLease, String> {
     let v: Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
     let obj = v.as_object().ok_or("body must be a JSON object")?;
-    let class = match obj.get("class") {
-        None | Some(Value::Null) => "batch".to_owned(),
-        Some(Value::String(s)) => s.clone(),
-        Some(_) => return Err("class must be a string".into()),
+    let text = |k: &str| -> Result<Option<String>, String> {
+        match obj.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(format!("{k} must be a string")),
+        }
+    };
+    let (class, via_class) = match (text("profile")?, text("class")?) {
+        (Some(p), Some(c)) if p != c => {
+            return Err(format!("profile {p:?} and class {c:?} disagree; send only profile"))
+        }
+        (Some(p), _) => (p, false),
+        (None, Some(c)) => (c, true),
+        (None, None) => ("batch".to_owned(), false),
     };
     let vram = match (obj.get("vram"), obj.get("vram_mib")) {
-        (Some(Value::String(s)), _) => crate::cli::parse_vram(s)?,
+        (Some(Value::String(s)), _) => Some(crate::cli::parse_vram(s)?),
         (Some(v), _) if !v.is_null() => return Err(format!("bad vram {v}")),
-        (_, None | Some(Value::Null)) => Vram::WholeCard,
+        (_, None | Some(Value::Null)) => None,
         (_, Some(Value::Number(n))) => match n.as_i64() {
-            Some(-1) => Vram::WholeCard,
-            Some(m) if m >= 0 => Vram::Mib(m as u64),
+            Some(-1) => Some(Vram::WholeCard),
+            Some(m) if m >= 0 => Some(Vram::Mib(m as u64)),
             _ => return Err(format!("bad vram_mib {n}")),
         },
         (_, Some(v)) => return Err(format!("bad vram_mib {v}")),
@@ -326,22 +342,75 @@ fn parse_lease_request(raw: &[u8]) -> Result<LeaseRequest, String> {
         Some(v) => return Err(format!("bad resume_id {v}")),
     };
     let card = parse_cards(obj)?;
-    Ok(LeaseRequest {
-        class,
+    let name = match text("label")? {
+        Some(l) => l,
+        None => text("name")?.unwrap_or_default(),
+    };
+    let yieldable = match obj.get("yieldable") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(v) => return Err(format!("bad yieldable {v}")),
+    };
+    Ok(RawLease {
+        req: LeaseRequest {
+            class,
+            vram: vram.unwrap_or(Vram::WholeCard),
+            yieldable: yieldable.unwrap_or(false),
+            name,
+            pid,
+            card,
+            resume_id,
+        },
+        via_class,
+        yieldable,
         vram,
-        yieldable: obj
-            .get("yieldable")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        name: obj
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
-        pid,
-        card,
-        resume_id,
     })
+}
+
+/// Resolve the requested profile (aliases and the old `class` field log a deprecation
+/// line) and fill in the profile's defaults. Unknown names are an error.
+fn resolve_profile(classes: &Classes, raw: RawLease) -> Result<LeaseRequest, String> {
+    let RawLease {
+        mut req,
+        via_class,
+        yieldable,
+        vram,
+    } = raw;
+    let asked = req.class.clone();
+    let Some((profile, alias)) = classes.resolve(&asked) else {
+        return Err(format!(
+            "unknown profile '{asked}'; known: {}",
+            classes.known_list()
+        ));
+    };
+    let profile = profile.to_owned();
+    let label = if req.name.is_empty() { "-" } else { &req.name };
+    if alias {
+        tracing::warn!(
+            "deprecated: class '{asked}' is an old name for profile '{profile}' (lease {label}); \
+             use --profile {profile} --label <text>"
+        );
+    } else if via_class {
+        tracing::info!(
+            "deprecated: --class {asked} (lease {label}); use --profile {asked}"
+        );
+    }
+    let p = classes.profile(&profile).cloned().unwrap_or_default();
+    if yieldable.is_none() {
+        req.yieldable = p.yieldable.unwrap_or(false);
+    }
+    if vram.is_none() {
+        req.vram = match p.vram {
+            Some(ProfileVram::Declared(v)) => v,
+            _ => Vram::WholeCard,
+        };
+    }
+    if p.exclusive {
+        req.yieldable = false;
+        req.vram = Vram::WholeCard;
+    }
+    req.class = profile;
+    Ok(req)
 }
 
 /// `card` (a name, "any", "all", "primary" or a comma list), `cards` (a list of names) or

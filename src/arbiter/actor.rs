@@ -39,7 +39,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{sleep, sleep_until, timeout, Instant};
 
 use super::{
-    merge_env, CardSel, CardStatus, Classes, Granted, HistoryEntry, LeaseRequest, LeaseStatus,
+    merge_env, CardSel, CardStatus, Classes, IdleWait, Granted, HistoryEntry, LeaseRequest, LeaseStatus,
     ModelHold, Msg, OffloadHook, QueueStatus, Settings, Status, Tuning, Vram, WaiterKind,
 };
 use crate::backend::{Backend, BackendError, Placement};
@@ -1507,13 +1507,15 @@ impl Actor {
     }
 
     /// How long the LLM must have been quiet before `job` may take the card.
+    /// Decided by the profile's `wait_for_llm_idle` field, never by its name.
     fn required_idle(&self, class: &str, prio: u32) -> Duration {
-        if self.t.idle_wait_classes.contains(class) {
-            self.t.idle
-        } else if prio > self.classes.llm() {
-            self.t.gap_after(&self.last_llm_class)
-        } else {
-            Duration::ZERO // outranks the LLM: no waiting beyond in-flight requests
+        match self.classes.idle_wait(class) {
+            IdleWait::Idle => self.t.idle,
+            IdleWait::Gap => self.t.gap_after(&self.last_llm_class),
+            IdleWait::For(d) => d,
+            IdleWait::Auto if prio > self.classes.llm() => self.t.gap_after(&self.last_llm_class),
+            // outranks the LLM: no waiting beyond in-flight requests
+            IdleWait::Auto => Duration::ZERO,
         }
     }
 

@@ -242,7 +242,25 @@ async fn unknown_class_fails_cleanly() {
     let api = api().await;
     let d = run(api.addr, &["run", "--class", "nope", "--", "true"]).await;
     assert_eq!(d.rc, 1);
-    assert!(d.err.contains("unknown class"), "{}", d.err);
+    assert!(d.err.contains("unknown profile 'nope'"), "{}", d.err);
+    let d = run(api.addr, &["run", "--profile", "nope", "--", "true"]).await;
+    assert_eq!(d.rc, 1);
+    assert!(d.err.contains("unknown profile 'nope'"), "{}", d.err);
+    let d = run(api.addr, &["run", "--profile", "batch", "--class", "batch", "--", "true"]).await;
+    assert_eq!(d.rc, 2, "--profile and --class conflict: {}", d.err);
+}
+
+#[tokio::test]
+async fn profile_and_label_run_a_job() {
+    let api = api().await;
+    let d = run(
+        api.addr,
+        &["run", "--profile", "interactive", "--label", "bench x", "--vram", "1G", "--", "true"],
+    )
+    .await;
+    assert_eq!(d.rc, 0, "{}", d.err);
+    let hist: Vec<String> = api.rig.status().await.history.into_iter().map(|h| h.msg).collect();
+    assert!(hist.iter().any(|m| m.contains("interactive/bench x")), "{hist:?}");
 }
 
 #[tokio::test]

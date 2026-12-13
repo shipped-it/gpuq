@@ -71,27 +71,156 @@ impl Serialize for Vram {
     }
 }
 
-/// Priority classes. Lower number = more important. `llm` always exists.
+/// How long the LLM must have been quiet before a job of a profile may take its card.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IdleWait {
+    /// Not set: profiles ranked below `llm` wait the gap after the last LLM request, the
+    /// others do not wait.
+    #[default]
+    Auto,
+    /// The full `[llm] idle_s`.
+    Idle,
+    /// The gap after the last LLM request (`gap_s`, or its class's `gap_s`).
+    Gap,
+    /// A fixed time (zero = no wait beyond in-flight requests).
+    For(Duration),
+}
+
+impl fmt::Display for IdleWait {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            IdleWait::Auto => f.write_str("auto"),
+            IdleWait::Idle => f.write_str("idle"),
+            IdleWait::Gap => f.write_str("gap"),
+            IdleWait::For(d) => write!(f, "{}s", d.as_secs_f64()),
+        }
+    }
+}
+
+/// What a lease of a profile gets when the request does not say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileVram {
+    Declared(Vram),
+    /// Account by measured per-process use; the request must still declare a size until
+    /// gpuq has measured one.
+    Measure,
+}
+
+/// A named bundle of scheduling behaviour. Every class is a profile; the behaviour is in
+/// explicit fields, never in the name.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Profile {
+    /// Lower number = more important (same scale as `[classes]`).
+    pub prio: u32,
+    pub idle: IdleWait,
+    /// Longest a lease of this profile should wait in the queue.
+    pub max_wait: Option<Duration>,
+    /// Profiles (or "llm") whose holders this one may push out once `max_wait` is over.
+    pub preempts: Vec<String>,
+    /// Default for `yieldable` when the request does not say.
+    pub yieldable: Option<bool>,
+    /// Default VRAM when the request does not say.
+    pub vram: Option<ProfileVram>,
+    /// While held, nothing else is granted on its cards and LLM requests are refused.
+    pub exclusive: bool,
+}
+
+/// Priority classes (profiles). Lower number = more important. `llm` always exists.
 #[derive(Clone, Debug)]
 pub struct Classes {
     prio: BTreeMap<String, u32>,
+    profiles: BTreeMap<String, Profile>,
+    /// Old class names that map to a profile (`--class comfyui` -> interactive).
+    aliases: BTreeMap<String, String>,
 }
 
 impl Classes {
-    /// Fails when `llm` is missing.
+    /// Fails when `llm` is missing. Every class becomes a profile with default behaviour.
     pub fn new(prio: BTreeMap<String, u32>) -> Result<Self, String> {
-        if !prio.contains_key("llm") {
+        let profiles = prio
+            .iter()
+            .map(|(k, &p)| {
+                (
+                    k.clone(),
+                    Profile {
+                        prio: p,
+                        ..Profile::default()
+                    },
+                )
+            })
+            .collect();
+        Classes::with_profiles(profiles, BTreeMap::new())
+    }
+
+    /// Fails when `llm` is missing or an alias does not lead to a profile.
+    pub fn with_profiles(
+        profiles: BTreeMap<String, Profile>,
+        aliases: BTreeMap<String, String>,
+    ) -> Result<Self, String> {
+        if !profiles.contains_key("llm") {
             return Err("classes must define \"llm\"".into());
         }
-        Ok(Classes { prio })
+        for (a, p) in &aliases {
+            if !profiles.contains_key(p) {
+                return Err(format!("alias {a:?} points to unknown profile {p:?}"));
+            }
+            if profiles.contains_key(a) {
+                return Err(format!("alias {a:?} is also a profile"));
+            }
+        }
+        let prio = profiles.iter().map(|(k, p)| (k.clone(), p.prio)).collect();
+        Ok(Classes {
+            prio,
+            profiles,
+            aliases,
+        })
+    }
+
+    /// Profiles named here wait the full idle time unless they set their own wait
+    /// (`[llm] idle_wait_classes`, the older way of saying `wait_for_llm_idle = "idle"`).
+    pub fn apply_idle_wait_classes<'a>(&mut self, names: impl IntoIterator<Item = &'a String>) {
+        for n in names {
+            if let Some(p) = self.profiles.get_mut(n) {
+                if p.idle == IdleWait::Auto {
+                    p.idle = IdleWait::Idle;
+                }
+            }
+        }
     }
 
     pub fn contains(&self, class: &str) -> bool {
         self.prio.contains_key(class)
     }
 
+    /// The profile a requested name stands for, and whether it was a deprecated alias.
+    pub fn resolve(&self, name: &str) -> Option<(&str, bool)> {
+        if let Some((k, _)) = self.profiles.get_key_value(name) {
+            return Some((k.as_str(), false));
+        }
+        self.aliases.get(name).map(|p| (p.as_str(), true))
+    }
+
+    pub fn profile(&self, name: &str) -> Option<&Profile> {
+        self.profiles.get(name)
+    }
+
+    pub fn profiles(&self) -> impl Iterator<Item = (&str, &Profile)> {
+        self.profiles.iter().map(|(k, p)| (k.as_str(), p))
+    }
+
+    pub fn aliases(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.aliases.iter().map(|(a, p)| (a.as_str(), p.as_str()))
+    }
+
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.prio.keys().map(String::as_str)
+    }
+
+    /// Known names, most important first, for error messages.
+    pub fn known_list(&self) -> String {
+        let mut known: Vec<&str> = self.names().collect();
+        known.sort_by_key(|n| (self.job_prio(n), *n));
+        known.join(", ")
     }
 
     pub fn llm(&self) -> u32 {
@@ -115,6 +244,11 @@ impl Classes {
     pub fn llm_prio(&self, class: &str) -> u32 {
         self.prio.get(class).copied().unwrap_or_else(|| self.llm())
     }
+
+    /// The idle wait of a profile (`Auto` for unknown names).
+    pub fn idle_wait(&self, class: &str) -> IdleWait {
+        self.profiles.get(class).map(|p| p.idle).unwrap_or_default()
+    }
 }
 
 /// Per-class overrides for the quiet time after an LLM request and the reload delay, and
@@ -131,8 +265,10 @@ pub struct ClassTuning {
 /// Scheduling knobs, from the `[llm]`, `[gpu]` and `[hooks]` config sections.
 #[derive(Clone, Debug)]
 pub struct Tuning {
-    /// Silence required before classes in `idle_wait_classes` take the card.
+    /// Silence required before profiles with `wait_for_llm_idle = "idle"` take the card.
     pub idle: Duration,
+    /// Older shorthand: these profiles get `wait_for_llm_idle = "idle"` unless they set
+    /// their own wait. Folded into the profiles when the arbiter starts.
     pub idle_wait_classes: HashSet<String>,
     /// Silence required before other classes below the LLM take the card.
     pub gap: Duration,
@@ -596,13 +732,15 @@ pub fn spawn(
 /// on `cards[llm_card]` unless `settings.llm` names its cards. Panics if `cards` is empty or
 /// `llm_card` is out of range.
 pub fn spawn_cards(
-    settings: Settings,
+    mut settings: Settings,
     cards: Vec<Card>,
     llm_card: usize,
     backend: Arc<dyn Backend>,
     offload: Option<Arc<dyn OffloadHook>>,
 ) -> Handle {
     assert!(llm_card < cards.len(), "llm_card out of range");
+    let names = settings.tuning.idle_wait_classes.clone();
+    settings.classes.apply_idle_wait_classes(&names);
     let many = cards.len() > 1;
     let (tx, rx) = mpsc::unbounded_channel();
     let handle = Handle {
