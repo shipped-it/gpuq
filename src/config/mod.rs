@@ -162,6 +162,24 @@ pub struct Api {
     /// Prefix for the on-demand `/procs` scan of other users' processes, e.g.
     /// `["sudo", "-n"]`; empty: scan as gpuq's own user (sees only its processes).
     pub procs_elevate: Vec<String>,
+    /// Where `gpuq hold --until-release` / `gpuq hold -- CMD` holds are kept across restarts.
+    /// Default `$XDG_STATE_HOME/gpuq/holds.json`, else `~/.local/state/gpuq/holds.json`.
+    pub holds_file: Option<PathBuf>,
+}
+
+impl Api {
+    pub fn holds_path(&self) -> Option<PathBuf> {
+        if let Some(p) = &self.holds_file {
+            return Some(p.clone());
+        }
+        let env = |k: &str| {
+            std::env::var_os(k)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let dir = env("XDG_STATE_HOME").or_else(|| env("HOME").map(|h| h.join(".local/state")))?;
+        Some(dir.join("gpuq/holds.json"))
+    }
 }
 
 impl Default for Api {
@@ -171,6 +189,7 @@ impl Default for Api {
             port: 9390,
             wait_stats: false,
             procs_elevate: Vec::new(),
+            holds_file: None,
         }
     }
 }
@@ -684,6 +703,19 @@ impl Config {
                     p.push(format!("class.{name}: preempts unknown class {t:?}"));
                 }
             }
+            for t in &cfg.evict {
+                if !prio.contains_key(t) || t == "llm" {
+                    p.push(format!("class.{name}: evict: unknown class {t:?} (for the LLM use unload_llm)"));
+                }
+            }
+            for t in &cfg.deny {
+                if t != "llm" && !prio.contains_key(t) {
+                    p.push(format!("class.{name}: deny: unknown class {t:?}"));
+                }
+                if t == name {
+                    p.push(format!("class.{name}: cannot deny itself"));
+                }
+            }
             if cfg.exclusive && cfg.yieldable == Some(true) {
                 p.push(format!("class.{name}: an exclusive class cannot be yieldable"));
             }
@@ -719,6 +751,12 @@ impl Config {
                 prof.yieldable = c.yieldable;
                 prof.vram = c.vram_default().ok().flatten();
                 prof.exclusive = c.exclusive;
+                prof.evict = c.evict.clone();
+                prof.unload_llm = c.unload_llm;
+                prof.deny = c.deny.clone();
+                prof.deny_hint = c.deny_hint.clone();
+                prof.on_hold = c.on_hold.clone();
+                prof.on_release = c.on_release.clone();
                 for a in &c.aliases {
                     if !prio.contains_key(a) {
                         aliases.insert(a.clone(), name.clone());
@@ -860,6 +898,18 @@ impl Config {
             }
             if p.exclusive {
                 f.push("exclusive".into());
+            }
+            if !p.evict.is_empty() {
+                f.push(format!("evicts {}", p.evict.join(",")));
+            }
+            if p.unload_llm {
+                f.push("unloads the LLM at once".into());
+            }
+            if !p.deny.is_empty() {
+                f.push(format!("denies {}", p.deny.join(",")));
+            }
+            if !p.on_hold.is_empty() || !p.on_release.is_empty() {
+                f.push("hooks".into());
             }
             let al: Vec<&str> = classes.aliases().filter(|(_, t)| t == n).map(|(a, _)| a).collect();
             if !al.is_empty() {

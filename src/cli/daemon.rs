@@ -494,7 +494,12 @@ async fn serve(cfg: Config, path: Option<&Path>) -> Result<(), String> {
     let mut api = Api::new(handle.clone(), extra)
         .with_yield_signal(cfg.run.yield_signal.clone())
         .with_reload(reloader.clone())
-        .with_procs(proc_scan(scan_cards, cfg.api.procs_elevate.clone()));
+        .with_procs(proc_scan(scan_cards, cfg.api.procs_elevate.clone()))
+        .with_holds({
+            let holds = crate::api::Holds::new(cfg.api.holds_path());
+            holds.restore(&handle);
+            holds
+        });
     if let Some(d) = desktop {
         api = api.with_desktop(d);
     }

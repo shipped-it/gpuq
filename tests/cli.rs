@@ -609,3 +609,42 @@ async fn release_ends_a_hold_and_stops_a_run() {
     let d = run(api.addr, &["release", "nobody"]).await;
     assert_eq!(d.rc, 1, "{}", d.err);
 }
+
+#[tokio::test]
+async fn hold_with_a_command_lasts_as_long_as_the_command() {
+    let api = api().await;
+    let child = gpuq(api.addr, &["hold", "--class", "realtime", "--", "sleep", "1"])
+        .spawn()
+        .unwrap();
+    assert!(
+        status_within(&api.rig, Duration::from_secs(3), |s| s
+            .leases
+            .iter()
+            .any(|l| l.name == "sleep" && l.class == "realtime"))
+        .await
+    );
+    let d = finish(child).await;
+    assert_eq!(d.rc, 0, "{}", d.err);
+    assert!(d.err.contains("for as long as sleep"), "{}", d.err);
+    assert!(status_within(&api.rig, Duration::from_secs(1), |s| s.leases.is_empty()).await);
+}
+
+#[tokio::test]
+async fn hold_until_release_returns_at_once_and_release_owner_ends_it() {
+    let api = api().await;
+    let args = ["hold", "--class", "realtime", "--vram", "1G", "--until-release", "--owner", "toggle"];
+    let d = run(api.addr, &args).await;
+    assert_eq!(d.rc, 0, "{}", d.err);
+    assert!(d.out.contains("realtime/toggle holds the GPU"), "{}", d.out);
+    let d = run(api.addr, &args).await;
+    assert_eq!(d.rc, 0, "{}", d.err);
+    assert!(d.out.contains("already held"), "{}", d.out);
+    assert_eq!(api.rig.status().await.leases.len(), 1);
+    let d = run(api.addr, &["status"]).await;
+    assert!(d.out.contains("until `gpuq release --owner toggle`"), "{}", d.out);
+    for _ in 0..2 {
+        let d = run(api.addr, &["release", "--owner", "toggle"]).await;
+        assert_eq!(d.rc, 0, "{}", d.err);
+    }
+    assert!(api.rig.status().await.leases.is_empty());
+}

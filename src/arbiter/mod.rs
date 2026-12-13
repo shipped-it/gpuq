@@ -121,8 +121,18 @@ pub struct ClassRules {
     pub yieldable: Option<bool>,
     /// Default VRAM when the request does not say.
     pub vram: Option<ClassVram>,
-    /// While held, nothing else is granted on its cards and LLM requests are refused.
+    /// While held, nothing else is granted on its cards (LLM requests wait).
     pub exclusive: bool,
+    /// Classes whose leases are ended when this class asks for the card.
+    pub evict: Vec<String>,
+    /// Unload the LLM without waiting for it to be idle.
+    pub unload_llm: bool,
+    /// Classes (or "llm") refused at once while this class holds or waits, and the hint.
+    pub deny: Vec<String>,
+    pub deny_hint: Option<String>,
+    /// Commands run when a lease of this class is granted / ends.
+    pub on_hold: Vec<String>,
+    pub on_release: Vec<String>,
 }
 
 /// Priority classes and their rules. Lower number = more important. `llm` always exists.
@@ -551,6 +561,9 @@ pub enum ArbiterError {
     NoEnv(String),
     #[error("{0}")]
     MixedVendors(String),
+    /// Refused at once by a holder's `deny`: the reason and hint.
+    #[error("{0}")]
+    Denied(String),
 }
 
 // ------------------------------------------------------------------------ status
@@ -696,6 +709,8 @@ enum Msg {
     Release(String),
     /// `gpuq release <id|name>`.
     Revoke(String, oneshot::Sender<Result<String, String>>),
+    /// Whether a lease or LLM request of this class is refused now (`deny`), and why.
+    Denied(String, oneshot::Sender<Option<String>>),
     /// New classes and tuning from a config reload.
     Reload(Box<(Classes, Tuning)>),
     Status(oneshot::Sender<Status>),
@@ -861,6 +876,7 @@ impl Handle {
     /// Wait until an LLM request for `model` may go to the backend. Keep the guard for the
     /// whole request, response streaming included.
     pub async fn enter_llm(&self, model: &str, class: &str) -> Result<LlmGuard, ArbiterError> {
+        self.check_denied(class).await?;
         let id = self.next_id();
         let (reply, rx) = oneshot::channel();
         self.send(Msg::EnterLlm {
@@ -884,8 +900,21 @@ impl Handle {
 
     /// Wait for a lease. The lease lasts until it is dropped. Fails at once when
     /// [`Handle::check_card`] refuses the card selection.
+    /// Refused at once while a class that denies `class` holds or waits.
+    pub async fn check_denied(&self, class: &str) -> Result<(), ArbiterError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Msg::Denied(class.to_owned(), reply))?;
+        match rx.await.map_err(|_| ArbiterError::Closed)? {
+            Some(why) => Err(ArbiterError::Denied(why)),
+            None => Ok(()),
+        }
+    }
+
     pub async fn acquire(&self, req: LeaseRequest) -> Result<Lease, ArbiterError> {
         self.check_card(&req.card)?;
+        if req.resume_id.is_none() {
+            self.check_denied(&req.class).await?;
+        }
         let id = self.next_id();
         let (reply, rx) = oneshot::channel();
         let (class, vram, yieldable) = (req.class.clone(), req.vram, req.yieldable);
@@ -1033,14 +1062,18 @@ impl Lease {
 
     /// Whether the arbiter asked this lease to yield.
     pub fn yield_requested(&self) -> bool {
-        *self.yield_rx.borrow()
+        *self.yield_rx.borrow() || *self.revoke_rx.borrow()
     }
 
     /// Resolves once the arbiter asks this lease to yield (never, if the arbiter stops).
     pub async fn yield_wanted(&self) {
         let mut rx = self.yield_rx.clone();
-        if rx.wait_for(|y| *y).await.is_err() {
-            std::future::pending::<()>().await;
+        let closed = tokio::select! {
+            r = rx.wait_for(|y| *y) => r.is_err(),
+            _ = self.revoked() => false,
+        };
+        if closed {
+            self.revoked().await;
         }
     }
 }

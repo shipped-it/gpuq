@@ -98,9 +98,38 @@ fn arr_of(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], Vec::as_slice)
 }
 
+/// `game/steam granted (L1-3), until `gpuq release --owner steam`, since 18:40 (2h05m)`.
+fn hold_text(h: &Value) -> String {
+    let since = n(h, "since");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let state = match h.get("lease").and_then(Value::as_str) {
+        Some(l) => format!("granted ({l})"),
+        None => "queued".into(),
+    };
+    let lives = match h.get("pid").and_then(Value::as_u64) {
+        Some(pid) => format!(
+            "while pid {pid} runs ({})",
+            h.get("cmd").and_then(Value::as_str).unwrap_or("?")
+        ),
+        None => format!("until `gpuq release --owner {}`", s(h, "owner")),
+    };
+    format!(
+        "{}/{} {state}, {lives}, since {} ({})",
+        s(h, "class"),
+        s(h, "owner"),
+        &clock(since)[..5],
+        age(now.saturating_sub(since))
+    )
+}
+
 fn explain(st: &Value, who: &str) -> String {
     let hit = |v: &Value| s(v, "id") == who || s(v, "name") == who || s(v, "class") == who;
     let mut out = String::new();
+    for h in arr(st, "holds").iter().filter(|h| s(h, "owner") == who || s(h, "class") == who) {
+        out.push_str(&format!("hold {}\n", hold_text(h)));
+    }
     for l in arr(st, "leases").iter().filter(|l| hit(l)) {
         let waiting: Vec<String> = arr(st, "queue")
             .iter()
@@ -250,6 +279,9 @@ fn render(st: &Value) -> String {
                 n(l, "age_s")
             ),
         );
+    }
+    for h in arr(st, "holds") {
+        put("hold", hold_text(h));
     }
     for w in arr(st, "queue") {
         let vram = w

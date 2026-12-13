@@ -9,10 +9,10 @@ should be automatic: detect the foreground GPU user, ask everything to yield, ha
 back afterwards. (The other direction, freeing the VRAM an idle desktop holds, is
 `[desktop]`, see `desktop.md`.)
 
-Today it is manual. The `interactive` class outranks `background` and `batch`, and
-`gpuq hold --class interactive --vram all` takes the whole card until you press Ctrl-C.
-Yieldable jobs get asked to give it up; the LLM is unloaded. Wrap a game launcher in
-`gpuq run --class interactive --vram all -- game` to get the same without remembering.
+Today it is manual but complete: an `exclusive` class with `unload_llm` and `evict` (see
+`examples/exclusive-class.toml`), held with `gpuq hold --class game -- CMD` for as long as
+the program lives, or `gpuq hold --class game --until-release` / `gpuq release --owner` as a
+toggle. Still to do: noticing the program by itself.
 
 ## Multi-GPU leftovers
 

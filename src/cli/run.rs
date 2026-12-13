@@ -62,9 +62,14 @@ pub struct HoldArgs {
     /// VRAM to reserve, e.g. 8G, 3000M or all. Default: the class's vram, else all.
     #[arg(long)]
     vram: Option<String>,
-    /// Free text shown in `gpuq status` and the log. Drives no behaviour.
-    #[arg(long, visible_alias = "label", default_value = "manual")]
-    name: String,
+    /// Who holds it: shown in `gpuq status`, and the name `gpuq release --owner` takes.
+    /// Default: the command's basename, else "manual".
+    #[arg(long, visible_aliases = ["label", "owner"])]
+    name: Option<String>,
+    /// Let gpuq hold the lease itself until `gpuq release --owner NAME`, and return at once
+    /// (granted or queued). Asking again is harmless.
+    #[arg(long, conflicts_with = "cmd")]
+    until_release: bool,
     /// Card to hold: a name from `gpuq status`, a comma list, `all` or `any`. Default: any
     /// card with room.
     #[arg(long, value_name = "NAME|LIST|all|any")]
@@ -72,6 +77,11 @@ pub struct HoldArgs {
     /// Hold this many cards at once, any that have room.
     #[arg(long, value_name = "N", conflicts_with = "card")]
     cards: Option<usize>,
+    /// Run this command and hold the lease exactly as long as it lives (watched by gpuq,
+    /// so it ends with the process even if this `gpuq` is killed). The command starts at
+    /// once, whether the lease is granted yet or not.
+    #[arg(last = true)]
+    cmd: Vec<String>,
 }
 
 /// SIGINT, SIGTERM and SIGHUP, which `run` forwards and `hold` treats as "release now".
@@ -107,6 +117,8 @@ fn exit_for(sig: Signal) -> ExitCode {
 enum Fail {
     Down,
     Msg(String),
+    /// Refused at once by a holder's `deny` (409).
+    Denied(String),
     Signal(Signal),
 }
 
@@ -120,6 +132,10 @@ impl Fail {
             Fail::Msg(m) => {
                 say(&m);
                 ExitCode::FAILURE
+            }
+            Fail::Denied(m) => {
+                say(&m);
+                ExitCode::from(EX_TEMPFAIL)
             }
             Fail::Signal(sig) => exit_for(sig),
         }
@@ -154,6 +170,7 @@ impl Session {
     async fn acquire(addr: &str, body: Value, sigs: &mut Signals) -> Result<Session, Fail> {
         let mut stream = LeaseStream::open(addr, &body).await.map_err(|e| match e {
             ClientError::Down(_) => Fail::Down,
+            ClientError::Refused(m) if m.contains("(409 ") => Fail::Denied(m),
             e => Fail::Msg(e.to_string()),
         })?;
         let t0 = Instant::now();
@@ -470,10 +487,14 @@ pub async fn run(addr: &str, a: RunArgs) -> ExitCode {
 }
 
 pub async fn hold(addr: &str, a: HoldArgs) -> ExitCode {
+    if a.until_release || !a.cmd.is_empty() {
+        return hold_daemon_side(addr, a).await;
+    }
+    let name = a.name.clone().unwrap_or_else(|| "manual".into());
     let body = match lease_body(
         a.class.as_deref(),
         a.vram.as_deref(),
-        &a.name,
+        &name,
         Some(false), // a hold cannot stop at a safe point
         a.card.as_deref(),
         a.cards,
@@ -516,6 +537,130 @@ pub async fn hold(addr: &str, a: HoldArgs) -> ExitCode {
         }
     }
 }
+
+/// `gpuq hold --until-release` and `gpuq hold -- CMD`: the daemon holds the lease (`POST /hold`).
+async fn hold_daemon_side(addr: &str, a: HoldArgs) -> ExitCode {
+    let owner = a.name.clone().unwrap_or_else(|| match a.cmd.first() {
+        Some(c) => Path::new(c)
+            .file_name()
+            .map_or_else(|| c.clone(), |f| f.to_string_lossy().into_owned()),
+        None => "manual".into(),
+    });
+    let mut body = match lease_body(
+        a.class.as_deref(),
+        a.vram.as_deref(),
+        &owner,
+        Some(false),
+        a.card.as_deref(),
+        a.cards,
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            say(&e);
+            return ExitCode::from(2);
+        }
+    };
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("pid"); // this process is not what the hold lives with
+    }
+    if a.cmd.is_empty() {
+        return match post_hold(addr, &body).await {
+            Ok(text) => {
+                println!("{text}; `gpuq release --owner {owner}` gives it back");
+                ExitCode::SUCCESS
+            }
+            Err(code) => code,
+        };
+    }
+    let mut child = match Command::new(&a.cmd[0]).args(&a.cmd[1..]).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            say(&format!("cannot run {}: {e}", a.cmd[0]));
+            return ExitCode::from(127);
+        }
+    };
+    if let Some(pid) = child.id() {
+        body["pid"] = json!(pid);
+        match post_hold(addr, &body).await {
+            Ok(text) => say(&format!("{text}, for as long as {} (pid {pid}) runs", a.cmd[0])),
+            Err(_) => say("running the command without a GPU lease"),
+        }
+    }
+    let mut sigs = Signals::new().ok();
+    let status = loop {
+        tokio::select! {
+            st = child.wait() => break st,
+            sig = async {
+                match sigs.as_mut() {
+                    Some(s) => s.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                // Ctrl-C reaches the command from the terminal; pass on what was sent to us.
+                if sig != Signal::SIGINT {
+                    if let Some(pid) = child.id() {
+                        let _ = kill(Pid::from_raw(pid as i32), sig);
+                    }
+                }
+            }
+        }
+    };
+    match status {
+        Ok(st) => match (st.code(), std::os::unix::process::ExitStatusExt::signal(&st)) {
+            (Some(c), _) => ExitCode::from(c as u8),
+            (None, Some(sig)) => ExitCode::from(128u8.saturating_add(sig as u8)),
+            _ => ExitCode::FAILURE,
+        },
+        Err(e) => {
+            say(&format!("lost the command: {e}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `POST /hold`; the text says whether it is granted or queued, and why.
+async fn post_hold(addr: &str, body: &Value) -> Result<String, ExitCode> {
+    match super::client::post_json(addr, "/hold", body).await {
+        Ok((_, v)) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
+            let h = &v["hold"];
+            let what = format!(
+                "{}/{}",
+                h["class"].as_str().unwrap_or("?"),
+                h["owner"].as_str().unwrap_or("?")
+            );
+            let again = if v["new"] == json!(false) { " (already held)" } else { "" };
+            Ok(match v["state"].as_str() {
+                Some("granted") => format!(
+                    "{what} holds the GPU{again} (lease {})",
+                    h["lease"].as_str().unwrap_or("?")
+                ),
+                _ => format!(
+                    "{what} is queued{again}: {}",
+                    v["why"].as_str().filter(|w| !w.is_empty()).unwrap_or("waiting")
+                ),
+            })
+        }
+        Ok((_, v)) => {
+            say(v.get("error").and_then(Value::as_str).unwrap_or("refused"));
+            Err(if v["denied"] == json!(true) {
+                ExitCode::from(EX_TEMPFAIL)
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        Err(ClientError::Down(_)) => {
+            say(&format!("gpuq is not running ({addr})"));
+            Err(ExitCode::from(EX_UNAVAILABLE))
+        }
+        Err(e) => {
+            say(&e.to_string());
+            Err(ExitCode::FAILURE)
+        }
+    }
+}
+
+/// Exit code when a holder's `deny` refused the lease (sysexits EX_TEMPFAIL: try later).
+pub const EX_TEMPFAIL: u8 = 75;
 
 #[cfg(test)]
 mod tests {

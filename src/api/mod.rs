@@ -44,7 +44,10 @@ use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{interval_at, Instant, MissedTickBehavior};
 
-use crate::arbiter::{CardSel, Classes, Handle, LeaseRequest, ClassVram, Vram};
+use crate::arbiter::{ArbiterError, CardSel, Classes, Handle, LeaseRequest, ClassVram, Vram};
+
+mod holds;
+pub use holds::{process_exit, Holds, HoldInfo};
 
 /// Default gap between keepalive pings on a lease stream.
 pub const PING_INTERVAL: Duration = Duration::from_secs(15);
@@ -80,6 +83,7 @@ pub struct Api {
     desktop: Option<crate::desktop::Handle>,
     reload: Option<Reloader>,
     procs: Option<ProcScan>,
+    holds: Holds,
 }
 
 /// On-demand scan of the processes that use each card: `{card: [holder, ...]}` with the
@@ -105,7 +109,15 @@ impl Api {
             desktop: None,
             reload: None,
             procs: None,
+            holds: Holds::default(),
         }
+    }
+
+    /// Keep the holds of `gpuq hold --until-release` and `gpuq hold -- CMD` here (the default
+    /// keeps them in memory only).
+    pub fn with_holds(mut self, holds: Holds) -> Self {
+        self.holds = holds;
+        self
     }
 
     /// Serve `GET /procs`.
@@ -186,6 +198,7 @@ impl Api {
             (&Method::GET, "/healthz") => text(StatusCode::OK, "ok"),
             (&Method::POST, "/lease") => self.lease(req).await,
             (&Method::POST, "/release") => self.release(req).await,
+            (&Method::POST, "/hold") => self.hold(req).await,
             (&Method::GET, "/procs") => self.procs().await,
             (&Method::POST, "/reload") => match &self.reload {
                 Some(r) => match r() {
@@ -236,6 +249,7 @@ impl Api {
         }
         if let Some(obj) = v.as_object_mut() {
             obj.insert("schema".into(), json!(STATUS_SCHEMA));
+            obj.insert("holds".into(), self.holds.status_json());
             obj.insert("version".into(), json!(env!("GPUQ_VERSION")));
         }
         json_resp(StatusCode::OK, v)
@@ -318,9 +332,11 @@ impl Api {
             Ok(c) => c.to_bytes(),
             Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
         };
-        let who = serde_json::from_slice::<Value>(&raw)
-            .ok()
-            .and_then(|v| v.get("id").and_then(Value::as_str).map(str::to_owned));
+        let body = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
+        if let Some(owner) = body.get("owner").and_then(Value::as_str).filter(|o| !o.is_empty()) {
+            return self.release_owner(owner).await;
+        }
+        let who = body.get("id").and_then(Value::as_str).map(str::to_owned);
         let Some(who) = who.filter(|w| !w.is_empty()) else {
             return json_resp(
                 StatusCode::BAD_REQUEST,
@@ -332,6 +348,91 @@ impl Api {
             Ok(Err(e)) => json_resp(StatusCode::NOT_FOUND, json!({"ok": false, "error": e})),
             Err(e) => json_resp(StatusCode::SERVICE_UNAVAILABLE, json!({"error": e.to_string()})),
         }
+    }
+
+    /// `POST /release {"owner": NAME}`: end NAME's hold, or its lease; nothing held is fine too.
+    async fn release_owner(&self, owner: &str) -> Response<RespBody> {
+        if let Some(h) = self.holds.get(owner) {
+            self.holds.stop(owner).await;
+            let msg = format!("released {owner} ({} hold, asked for {}s ago)", h.class, unix_now().saturating_sub(h.since));
+            return json_resp(StatusCode::OK, json!({"ok": true, "message": msg}));
+        }
+        match self.arbiter.release(owner).await {
+            Ok(Ok(msg)) => json_resp(StatusCode::OK, json!({"ok": true, "message": msg})),
+            Ok(Err(_)) => json_resp(
+                StatusCode::OK,
+                json!({"ok": true, "message": format!("{owner} holds nothing")}),
+            ),
+            Err(e) => json_resp(StatusCode::SERVICE_UNAVAILABLE, json!({"error": e.to_string()})),
+        }
+    }
+
+    /// `POST /hold`: a lease request (`class`, `name` = the owner, `vram`, `card`) that the
+    /// daemon holds itself: until `POST /release {"owner"}`, or with `pid`, exactly as long
+    /// as that process lives. Answers within about 2 s, granted or still queued.
+    async fn hold(&self, req: Request<Incoming>) -> Response<RespBody> {
+        let raw = match Limited::new(req.into_body(), MAX_REQUEST).collect().await {
+            Ok(c) => c.to_bytes(),
+            Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
+        };
+        let pid = serde_json::from_slice::<Value>(&raw)
+            .ok()
+            .and_then(|v| v.get("pid").and_then(Value::as_u64))
+            .map(|p| p as u32);
+        let mut raw_req = match parse_lease_request(&raw) {
+            Ok(r) => r,
+            Err(e) => {
+                return json_resp(StatusCode::BAD_REQUEST, json!({"error": format!("bad hold request: {e}")}))
+            }
+        };
+        raw_req.yieldable = Some(false);
+        let mut lease_req = match resolve_class(&self.arbiter.classes(), raw_req) {
+            Ok(r) => r,
+            Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({ "error": e })),
+        };
+        lease_req.pid = pid;
+        lease_req.resume_id = None;
+        if let Err(e) = self.arbiter.check_card(&lease_req.card) {
+            return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()}));
+        }
+        let owner = lease_req.name.clone();
+        let fresh = match self.holds.get(&owner) {
+            Some(h) if h.class == lease_req.class && h.pid == pid => false,
+            _ => {
+                if let Err(e) = self.arbiter.check_denied(&lease_req.class).await {
+                    return json_resp(StatusCode::CONFLICT, json!({"error": e.to_string(), "denied": true}));
+                }
+                match self.holds.start(self.arbiter.clone(), lease_req, pid) {
+                    Ok(f) => f,
+                    Err(e) => return json_resp(StatusCode::CONFLICT, json!({ "error": e })),
+                }
+            }
+        };
+        // Give the grant a moment, so the answer usually says "granted".
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match self.holds.get(&owner) {
+                Some(h) if h.lease.is_some() => {
+                    return json_resp(StatusCode::OK, json!({"ok": true, "state": "granted", "new": fresh, "hold": h}))
+                }
+                None => {
+                    return json_resp(StatusCode::CONFLICT, json!({"error": format!("hold {owner} ended at once (refused, or its process is gone)")}))
+                }
+                Some(_) if Instant::now() >= deadline => break,
+                Some(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+        let why = self
+            .arbiter
+            .status()
+            .await
+            .ok()
+            .and_then(|st| st.queue.into_iter().find(|q| q.name == owner).map(|q| q.why))
+            .unwrap_or_default();
+        json_resp(
+            StatusCode::OK,
+            json!({"ok": true, "state": "queued", "why": why, "new": fresh, "hold": self.holds.get(&owner)}),
+        )
     }
 
     async fn lease(&self, req: Request<Incoming>) -> Response<RespBody> {
@@ -355,6 +456,15 @@ impl Api {
         };
         if let Err(e) = self.arbiter.check_card(&lease_req.card) {
             return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()}));
+        }
+        if lease_req.resume_id.is_none() {
+            match self.arbiter.check_denied(&lease_req.class).await {
+                Err(e @ ArbiterError::Denied(_)) => {
+                    return json_resp(StatusCode::CONFLICT, json!({"error": e.to_string(), "denied": true}))
+                }
+                Err(e) => return json_resp(StatusCode::SERVICE_UNAVAILABLE, json!({"error": e.to_string()})),
+                Ok(()) => {}
+            }
         }
         let (tx, rx) = mpsc::channel(8);
         let task = tokio::spawn(lease_stream(
@@ -530,6 +640,12 @@ fn parse_cards(obj: &serde_json::Map<String, Value>) -> Result<CardSel, String> 
     }
 }
 
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// The lease whose pid is `pid` or one of its ancestors (read from /proc).
 fn lease_of(pid: u32, leases: &[(u32, String)]) -> Option<String> {
     let mut p = pid;
@@ -603,7 +719,10 @@ async fn lease_stream(
         tokio::select! {
             r = &mut acquire => match r {
                 Ok(lease) => break lease,
-                Err(_) => return,
+                Err(e) => {
+                    let _ = emit(&tx, json!({"event": "denied", "error": e.to_string()})).await;
+                    return;
+                }
             },
             _ = tick.tick() => {
                 if !emit(&tx, json!({"event": "ping"})).await {
@@ -634,6 +753,7 @@ async fn lease_stream(
     let mut yielded = false;
     loop {
         tokio::select! {
+            biased;
             _ = lease.revoked() => {
                 let _ = emit(&tx, json!({"event": "revoked"})).await;
                 return;

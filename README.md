@@ -162,6 +162,8 @@ gpuq procs           processes using VRAM on each card, and their lease (or none
 gpuq release ID|NAME end someone's lease, or drop a queued job
 gpuq reload          re-read the config without a restart (also on SIGHUP)
 gpuq hold            hold the GPU until interrupted
+gpuq hold -- CMD     run CMD and hold the GPU exactly as long as it lives
+gpuq hold --until-release --owner NAME / gpuq release --owner NAME   a toggle
 gpuq check-config    validate the configuration and read the GPUs
 gpuq daemon          run the scheduler
 gpuq desktop         see "The desktop" below

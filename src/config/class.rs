@@ -32,8 +32,24 @@ pub struct ClassCfg {
     pub yieldable: Option<bool>,
     /// Default VRAM for leases that do not declare it: a size, `"all"`, or `"measure"`.
     pub vram: Option<String>,
-    /// While held, no other lease is granted on its cards and LLM requests are refused.
+    /// While held, nothing else is granted on its cards (LLM requests wait). Granted as soon
+    /// as no other lease and no LLM is on the card, whatever VRAM other processes use.
     pub exclusive: bool,
+    /// Classes whose running leases are ended when a lease of this class is requested; their
+    /// clients are told (`revoked`) and stop.
+    pub evict: Vec<String>,
+    /// Unload the LLM at once for this class, without waiting for it to be idle (in-flight
+    /// requests still finish).
+    pub unload_llm: bool,
+    /// Classes (or `"llm"`) refused at once while a lease of this class is held or queued,
+    /// instead of queueing; the refusal carries `deny_hint`.
+    pub deny: Vec<String>,
+    /// Told to the refused clients, e.g. "use the CPU fallback".
+    pub deny_hint: Option<String>,
+    /// Command (argv) run when a lease of this class is granted, and when it ends. Not
+    /// waited for; gets GPUQ_LEASE, GPUQ_CLASS, GPUQ_NAME in its environment.
+    pub on_hold: Vec<String>,
+    pub on_release: Vec<String>,
     /// Old class names that mean this class; using one logs a deprecation line.
     pub aliases: Vec<String>,
     /// Free text for humans (`check-config`, `status`).

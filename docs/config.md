@@ -36,6 +36,7 @@ loopback: anyone who can reach it can take the card.
 | `host` | `"127.0.0.1"` | Listen address. |
 | `port` | `9390` | Listen port. CLI: `--api HOST:PORT` or env `GPUQ_API`. |
 | `wait_stats` | `false` | Keep per-class queue wait statistics (count, mean, max, last, waits past `max_wait`) and show them in `status`. Costs nothing while off. |
+| `holds_file` | `$XDG_STATE_HOME/gpuq/holds.json` | Where `gpuq hold --until-release` and `gpuq hold -- CMD` holds are kept, so they survive a gpuq restart (a hold whose process is gone is dropped). |
 | `procs_elevate` | `[]` | Prefix for the on-demand `gpuq procs` scan, e.g. `["sudo", "-n"]`, to see other users' processes. Empty: gpuq scans as its own user. Nothing is scanned until asked. |
 
 ## [gpu]
@@ -342,7 +343,12 @@ is free text for `status` and the log.
 | `preempts` | `[]` | Classes whose **yieldable** leases are asked to yield once `max_wait` is over, whatever their priority, and `"llm"`: past `max_wait`, an idle LLM only keeps the card for the gap after its last request instead of `wait_for_llm_idle`. In-flight LLM requests always finish first. |
 | `yieldable` | request decides | Default for leases that do not say (`gpuq run --yieldable` always says yes). |
 | `vram` | request decides, else `all` | Default VRAM for leases that do not declare it: a size, `"all"`, or `"measure"`. |
-| `exclusive` | `false` | The lease takes the whole card; nothing else is granted on it while held. |
+| `exclusive` | `false` | The lease takes the whole card: nothing else is granted on it while held, and LLM requests wait (`gpuq status` says for whom). It is granted as soon as no other lease and no LLM is on the card, whatever VRAM other processes use, so the program it is for can start at once. |
+| `evict` | `[]` | Classes whose running leases end the moment a lease of this class is asked for. Their clients get `revoked`: `gpuq run` sends its job the yield signal (SIGTERM if not yieldable), services managed by gpuq stop. Queued leases of those classes keep waiting. |
+| `unload_llm` | `false` | Take the card from the LLM at once instead of after `wait_for_llm_idle` (in-flight requests still finish). |
+| `deny` | `[]` | Classes (or `"llm"`) refused at once while a lease of this class is held or queued, instead of queueing: `POST /lease` answers 409 and `gpuq run` exits 75 with the reason, the LLM gate answers 503. For clients that have a fallback, so they use it right away. |
+| `deny_hint` | | Added to the refusal, e.g. `"use the CPU voice"`. |
+| `on_hold`, `on_release` | `[]` | A command (argv list) started when a lease of this class is granted, and when it ends. Not waited for; it gets `GPUQ_LEASE`, `GPUQ_CLASS` and `GPUQ_NAME`. |
 | `aliases` | `[]` | Old class names that mean this class. Using one is accepted and logs a `deprecated:` line. |
 | `description` | | Free text for `check-config`. |
 
@@ -362,6 +368,26 @@ vram = "8G"
 wait_for_llm_idle = "gap"
 aliases = ["comfyui"]
 ```
+
+An exclusive class for something that must have the card to itself (a game, a benchmark),
+held with `gpuq hold` (see `examples/exclusive-class.toml`):
+
+```toml
+[class.game]
+priority = 0
+exclusive = true
+unload_llm = true
+evict = ["voice", "batch"]
+```
+
+```sh
+gpuq hold --class game -- steam            # held exactly as long as the command lives
+gpuq hold --class game --until-release --owner evening   # a toggle; returns at once
+gpuq release --owner evening                # ends it; harmless when nothing is held
+```
+
+There is no timeout on a hold: `gpuq status` lists each one with its owner, since when, and
+the command that ends it.
 
 ## [run]
 

@@ -91,7 +91,12 @@ enum Cmd {
     /// queued job by name. Its `gpuq run` asks the job to stop.
     Release {
         /// Lease id (from `gpuq status`) or name.
-        lease: String,
+        #[arg(required_unless_present = "owner", conflicts_with = "owner")]
+        lease: Option<String>,
+        /// End whatever NAME holds (a `gpuq hold --owner NAME`, or the lease named NAME).
+        /// Nothing held is not an error.
+        #[arg(long, value_name = "NAME")]
+        owner: Option<String>,
     },
     /// List the processes using VRAM on each card and the lease each belongs to, so GPU use
     /// without a lease shows up. Scans once, when asked.
@@ -140,7 +145,14 @@ pub fn main() -> ExitCode {
         Cmd::Status { json } => block_on(status::status(&api, json)),
         Cmd::Run(args) => block_on(run::run(&api, args)),
         Cmd::Hold(args) => block_on(run::hold(&api, args)),
-        Cmd::Release { lease } => block_on(simple(&api, "/release", json!({ "id": lease }))),
+        Cmd::Release { lease, owner } => block_on(simple(
+            &api,
+            "/release",
+            match owner {
+                Some(o) => json!({ "owner": o }),
+                None => json!({ "id": lease }),
+            },
+        )),
         Cmd::Reload => block_on(simple(&api, "/reload", json!({}))),
         Cmd::Why { who } => block_on(status::why(&api, &who)),
         Cmd::Procs { json } => block_on(status::procs(&api, json)),

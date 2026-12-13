@@ -1,0 +1,21 @@
+# An exclusive class: something that must have the GPU to itself, such as a game or a
+# benchmark. Every field is optional; add only the ones you want to the [class.NAME] table
+# of your config. Nothing is built in: the class name is yours to choose.
+
+[class.game]
+priority = 0              # ahead of everything (lower = more important)
+exclusive = true          # the whole card; nothing else is granted while held, LLM requests wait
+unload_llm = true         # take the card from the LLM at once (in-flight requests finish)
+evict = ["batch"]         # end these classes' running leases when the hold is asked for
+# deny = ["voice"]        # refuse these classes at once (409 / exit 75) instead of queueing them,
+# deny_hint = "use the CPU fallback"   # for clients that have something else to fall back on
+# on_hold = ["notify-send", "GPU reserved"]       # run when granted; not waited for
+# on_release = ["notify-send", "GPU free again"]  # run when it ends
+
+# Hold it for exactly as long as a program runs (watched by pidfd; no grace, no timeout):
+#   gpuq hold --class game -- steam
+# Or as a toggle, from a script, a hotkey or a game launcher's pre/post commands:
+#   gpuq hold --class game --until-release --owner evening
+#   gpuq release --owner evening
+# Both return within about 2 s and are harmless to repeat. `gpuq status` shows who holds the
+# class and since when.

@@ -560,6 +560,36 @@ fn unix_secs(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// "since 18:40 (2h05m)": how long a lease has been held, in local time.
+fn held_since(t: SystemTime) -> String {
+    let secs = age_s(t) as u64;
+    let local = chrono_hm(unix_secs(t));
+    let dur = if secs >= 3600 {
+        format!("{}h{:02}m", secs / 3600, secs % 3600 / 60)
+    } else if secs >= 60 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    };
+    format!("since {local} ({dur})")
+}
+
+/// HH:MM of a Unix time in local time.
+fn chrono_hm(t: u64) -> String {
+    #[cfg(unix)]
+    {
+        use nix::libc;
+        let secs = t as libc::time_t;
+        // SAFETY: localtime_r only writes into the struct we pass.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        if !unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+            return format!("{:02}:{:02}", tm.tm_hour, tm.tm_min);
+        }
+    }
+    let d = t % 86_400;
+    format!("{:02}:{:02}", d / 3600, d / 60 % 60)
+}
+
 fn age_s(t: SystemTime) -> f64 {
     t.elapsed().map_or(0.0, |d| d.as_secs_f64())
 }
@@ -1043,6 +1073,9 @@ impl Actor {
             Msg::Acquire { id, req, reply } => self.acquire(id, req, reply),
             Msg::Cancel(id) => self.cancel(id),
             Msg::Release(id) => self.release(&id),
+            Msg::Denied(class, reply) => {
+                let _ = reply.send(self.denied(&class));
+            }
             Msg::Revoke(who, reply) => {
                 let _ = reply.send(self.revoke(&who));
             }
@@ -1269,6 +1302,7 @@ impl Actor {
             "queue {}/{}{on} vram={}",
             req.class, req.name, req.vram
         ));
+        self.evict_for(&req.class, &req.name);
         self.waiters.push(Waiter {
             id,
             seq,
@@ -1380,6 +1414,89 @@ impl Actor {
         }
     }
 
+    fn exclusive(&self, class: &str) -> bool {
+        self.classes.rules(class).is_some_and(|r| r.exclusive)
+    }
+
+    /// The refusal for a new lease or LLM request of `class`, if a lease or waiter whose class
+    /// denies it is there.
+    fn denied(&self, class: &str) -> Option<String> {
+        let denies = |c: &str| {
+            self.classes
+                .rules(c)
+                .filter(|r| r.deny.iter().any(|d| d == class))
+                .map(|r| r.deny_hint.clone())
+        };
+        let (holder, name, since, hint) = self
+            .leases
+            .iter()
+            .find_map(|l| Some((&l.class, &l.name, Some(l.since), denies(&l.class)?)))
+            .or_else(|| {
+                self.waiters
+                    .iter()
+                    .find_map(|w| Some((&w.class, &w.name, None, denies(&w.class)?)))
+            })?;
+        let when = since.map_or_else(|| "(queued)".to_owned(), held_since);
+        let hint = hint.map_or_else(String::new, |h| format!("; {h}"));
+        Some(format!("{class} is refused while {holder}/{name} holds the GPU {when}{hint}"))
+    }
+
+    /// End the running leases whose class the newcomer's class evicts.
+    fn evict_for(&mut self, class: &str, name: &str) {
+        let Some(evict) = self.classes.rules(class).map(|r| r.evict.clone()) else {
+            return;
+        };
+        let doomed: Vec<String> = self
+            .leases
+            .iter()
+            .filter(|l| evict.contains(&l.class))
+            .map(|l| l.id.clone())
+            .collect();
+        for id in doomed {
+            let i = self.leases.iter().position(|l| l.id == id).expect("just listed");
+            let lease = self.leases.remove(i);
+            if let Some(tx) = &lease.revoke_tx {
+                tx.send_replace(true);
+            }
+            self.event(format!(
+                "evict {} {}/{} for {class}/{name}",
+                lease.id, lease.class, lease.name
+            ));
+            self.after_release(lease);
+        }
+    }
+
+    /// Start the class's `on_hold` / `on_release` command; not waited for.
+    fn hook_for(&mut self, class: &str, name: &str, id: &str, hold: bool) {
+        let Some(r) = self.classes.rules(class) else {
+            return;
+        };
+        let argv = if hold { &r.on_hold } else { &r.on_release };
+        let Some((prog, args)) = argv.split_first() else {
+            return;
+        };
+        let which = if hold { "on_hold" } else { "on_release" };
+        let mut cmd = tokio::process::Command::new(prog);
+        cmd.args(args)
+            .env("GPUQ_LEASE", id)
+            .env("GPUQ_CLASS", class)
+            .env("GPUQ_NAME", name)
+            .stdin(std::process::Stdio::null());
+        match cmd.spawn() {
+            Ok(mut child) => {
+                let what = format!("class.{class} {which}");
+                tokio::spawn(async move {
+                    match child.wait().await {
+                        Ok(s) if s.success() => {}
+                        Ok(s) => tracing::warn!("{what} exited with {s}"),
+                        Err(e) => tracing::warn!("{what}: {e}"),
+                    }
+                });
+            }
+            Err(e) => self.warn(format!("class.{class} {which}: cannot start {prog}: {e}")),
+        }
+    }
+
     fn release(&mut self, id: &str) {
         if let Some(i) = self.leases.iter().position(|l| l.id == id) {
             let lease = self.leases.remove(i);
@@ -1400,6 +1517,7 @@ impl Actor {
 
     fn after_release(&mut self, lease: LeaseRec) {
         self.log_release(&lease);
+        self.hook_for(&lease.class, &lease.name, &lease.id, false);
         for &c in &lease.cards {
             if !self.busy(c) {
                 let card = &mut self.cards[c];
@@ -1574,6 +1692,9 @@ impl Actor {
     /// How long the LLM must have been quiet before `job` may take the card.
     /// Decided by the class's `wait_for_llm_idle` field, never by its name.
     fn required_idle(&self, class: &str, prio: u32) -> Duration {
+        if self.classes.rules(class).is_some_and(|r| r.unload_llm) {
+            return Duration::ZERO;
+        }
         match self.classes.idle_wait(class) {
             IdleWait::Idle => self.t.idle,
             IdleWait::Gap => self.t.gap_after(&self.last_llm_class),
@@ -1908,7 +2029,17 @@ impl Actor {
                 return false;
             }
             self.request_yield(i, self.waiters[idx].prio);
-            self.waiters[idx].note = format!("waiting for GPU job(s): {}", self.lease_names(i));
+            let names = self.lease_names(i);
+            let note = match self.held(i).find(|l| l.vram == Vram::WholeCard) {
+                Some(l) => format!(
+                    "{}/{} holds the card exclusively {}",
+                    l.class,
+                    l.name,
+                    held_since(l.since)
+                ),
+                None => format!("waiting for GPU job(s): {names}"),
+            };
+            self.waiters[idx].note = note;
             return false;
         }
         match self.llm_phase() {
@@ -1975,10 +2106,17 @@ impl Actor {
     fn pick(&self, idx: usize, readings: &[Option<VramReading>]) -> Option<Vec<usize>> {
         let w = &self.waiters[idx];
         let vram = w.vram()?;
+        let exclusive = self.exclusive(&w.class);
         let ok = |c: usize| {
             self.cards[c].state.is_idle_jobs()
                 && self.top_for(c) == Some(idx)
-                && readings[c].is_some_and(|r| self.fits_now(c, vram, r))
+                && if exclusive {
+                    // Other processes' VRAM (the program this class is for, maybe) does not
+                    // matter: only that no lease and no LLM is on the card.
+                    !self.busy(c)
+                } else {
+                    readings[c].is_some_and(|r| self.fits_now(c, vram, r))
+                }
         };
         match &w.target {
             Target::Card(c) => ok(*c).then(|| vec![*c]),
@@ -2118,6 +2256,9 @@ impl Actor {
 
     fn why_not_fit(&self, card: usize, vram: Vram, reading: VramReading) -> String {
         let c = &self.cards[card];
+        if let Some(l) = self.held(card).find(|l| l.vram == Vram::WholeCard) {
+            return format!("{}/{} holds the card exclusively {}", l.class, l.name, held_since(l.since));
+        }
         match vram {
             Vram::WholeCard if self.busy(card) => {
                 "needs the whole card: other leases active".into()
@@ -2288,6 +2429,7 @@ impl Actor {
             w.name,
             age_s(w.since)
         ));
+        self.hook_for(&w.class, &w.name, &id, true);
         self.install((lease, yield_rx), reply);
     }
 
