@@ -12,6 +12,7 @@ homepage = "https://github.com/spunwave/gpuq"
 keywords = ["gpu", "scheduler", "vram", "queue", "llm"]
 categories = ["command-line-utilities"]
 include = [
+    "/build.rs",
     "/src/",
     "/tests/",
     "/docs/",

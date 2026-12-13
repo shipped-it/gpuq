@@ -34,7 +34,7 @@ pub const EX_UNAVAILABLE: u8 = 69;
 #[derive(Parser)]
 #[command(
     name = "gpuq",
-    version,
+    version = env!("GPUQ_VERSION"),
     about = "GPU scheduler for Linux",
     long_about = "GPU scheduler for Linux. Programs request a GPU through gpuq, which grants it \
 by priority class and available VRAM. To free a card, gpuq can signal running jobs, stop and \

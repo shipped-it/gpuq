@@ -370,7 +370,7 @@ async fn serve(cfg: Config, path: Option<&Path>) -> Result<(), String> {
     };
     tracing::info!(
         "gpuq {} starting, config: {source}, backend: {}",
-        env!("CARGO_PKG_VERSION"),
+        env!("GPUQ_VERSION"),
         cfg.llm.backend.as_str()
     );
 
