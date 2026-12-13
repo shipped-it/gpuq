@@ -458,6 +458,10 @@ struct Waiter {
     held_at: Option<Instant>,
     /// Held because a more important class uses another model (see `model_hold`).
     model_held: bool,
+    /// Its profile's `max_wait` ran out (logged once).
+    overdue: bool,
+    /// When it queued, on the scheduler's clock (for `max_wait`).
+    queued: Instant,
     /// For an LLM request: the cards its model runs on.
     target: Target,
     want: Want,
@@ -1090,6 +1094,8 @@ impl Actor {
             note,
             held_at: None,
             model_held,
+            overdue: false,
+            queued: Instant::now(),
             target,
             want: Want::Llm { model, reply },
         });
@@ -1259,6 +1265,8 @@ impl Actor {
             note: String::new(),
             held_at: None,
             model_held: false,
+            overdue: false,
+            queued: Instant::now(),
             target,
             want: Want::Job {
                 vram: req.vram,
@@ -1519,6 +1527,60 @@ impl Actor {
         }
     }
 
+    /// Whether waiter `idx` has waited longer than its profile's `max_wait`. Logs it once,
+    /// and otherwise asks for a pass when the time runs out.
+    fn check_overdue(&mut self, idx: usize) -> bool {
+        let w = &self.waiters[idx];
+        let Some(max) = self.classes.profile(&w.class).and_then(|p| p.max_wait) else {
+            return false;
+        };
+        let waited = w.queued.elapsed();
+        if waited < max {
+            self.want(Instant::now() + (max - waited));
+            return false;
+        }
+        if !w.overdue {
+            let msg = format!(
+                "{}/{} waited past max_wait ({:.0}s): pushing out what its profile preempts",
+                w.class,
+                w.name,
+                max.as_secs_f64()
+            );
+            self.waiters[idx].overdue = true;
+            self.event(msg);
+        }
+        true
+    }
+
+    /// Whether waiter `idx`'s profile may push out `what` (a profile name or "llm").
+    fn preempts(&self, idx: usize, what: &str) -> bool {
+        self.classes
+            .profile(&self.waiters[idx].class)
+            .is_some_and(|p| p.preempts.iter().any(|x| x == what))
+    }
+
+    /// Past max_wait: ask yieldable leases of the profiles waiter `idx` preempts to yield,
+    /// whatever their priority.
+    fn yield_preempted(&mut self, card: usize, idx: usize) {
+        let Some(p) = self.classes.profile(&self.waiters[idx].class) else {
+            return;
+        };
+        let on = self.on(card);
+        let mut asked = Vec::new();
+        for l in self.held(card) {
+            if l.yieldable && p.preempts.contains(&l.class) && !*l.yield_tx.borrow() {
+                l.yield_tx.send_replace(true);
+                asked.push(format!(
+                    "ask {}/{} ({}){on} to yield (preempted after max_wait)",
+                    l.class, l.name, l.id
+                ));
+            }
+        }
+        for msg in asked {
+            self.event(msg);
+        }
+    }
+
     fn needs_slot_restore(&self, model: &str) -> bool {
         self.resident
             .as_ref()
@@ -1640,15 +1702,22 @@ impl Actor {
             self.note(idx, l, text);
             return false;
         }
-        let need = self.required_idle(&self.waiters[idx].class, self.waiters[idx].prio);
+        let mut need = self.required_idle(&self.waiters[idx].class, self.waiters[idx].prio);
+        let overdue = self.check_overdue(idx);
+        if overdue && self.preempts(idx, "llm") {
+            // Past max_wait: an LLM that is merely idle no longer keeps the card; only the
+            // gap after its last request (in-flight requests always finish first).
+            need = need.min(self.t.gap_after(&self.last_llm_class));
+        }
         let now = Instant::now();
         let idle = now.saturating_duration_since(self.last_llm);
         if idle < need {
             let text = format!(
-                "LLM ({}) used {:.0}s ago; card is handed over after {}s idle",
+                "LLM ({}) used {:.0}s ago; card is handed over after {}s idle{}",
                 self.last_llm_class,
                 idle.as_secs_f64(),
-                need.as_secs_f64()
+                need.as_secs_f64(),
+                if overdue { " (max_wait exceeded)" } else { "" }
             );
             self.note(idx, l, text);
             self.want(self.last_llm + need);
@@ -1833,6 +1902,9 @@ impl Actor {
         // ones to push on, so the other cards are not all asked to yield for it.
         if self.push_cards(idx, readings).contains(&i) && !self.fits_now(i, vram, reading) {
             self.request_yield(i, prio);
+            if self.check_overdue(idx) {
+                self.yield_preempted(i, idx);
+            }
             if !self.busy(i) {
                 self.maybe_offload(i, idx);
             }
@@ -2479,6 +2551,8 @@ mod tests {
             note: String::new(),
             held_at: None,
             model_held: false,
+            overdue: false,
+            queued: Instant::now(),
             target,
             want,
         }

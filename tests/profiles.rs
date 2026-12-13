@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use common::*;
-use gpuq::arbiter::{Classes, IdleWait, Profile};
+use gpuq::arbiter::{Classes, IdleWait, Profile, Vram};
 use tokio::time::Instant;
 
 fn profiles(extra: &[(&str, Profile)]) -> Classes {
@@ -93,6 +93,80 @@ async fn idle_wait_classes_still_work_as_shorthand() {
     let lease = rig.lease("batch", 6000, true, "job").await;
     assert!(t.elapsed() >= secs(2.9));
     drop(lease);
+}
+
+fn voice(max_wait: f64, preempts: &[&str]) -> (&'static str, Profile) {
+    (
+        "voice",
+        Profile {
+            prio: 2,
+            idle: IdleWait::Idle,
+            max_wait: Some(secs(max_wait)),
+            preempts: preempts.iter().map(|s| (*s).to_owned()).collect(),
+            yieldable: Some(true),
+            ..Profile::default()
+        },
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn max_wait_preempts_an_idle_llm() {
+    // Voice would wait the 100 s idle time; past max_wait (1 s) only the gap counts.
+    let rig = Rig::start(|s| {
+        s.tuning.idle = secs(100.0);
+        s.classes = profiles(&[voice(1.0, &["llm"])]);
+    })
+    .await;
+    rig.chat("big").await;
+    let t = Instant::now();
+    let lease = rig.lease("voice", 7000, true, "gpu-tts").await;
+    assert!(t.elapsed() >= secs(1.0) && t.elapsed() < secs(3.0), "{:?}", t.elapsed());
+    let hist: Vec<String> = rig.status().await.history.into_iter().map(|h| h.msg).collect();
+    assert!(hist.iter().any(|m| m.contains("voice/gpu-tts waited past max_wait")), "{hist:?}");
+    drop(lease);
+}
+
+#[tokio::test(start_paused = true)]
+async fn max_wait_without_llm_in_preempts_keeps_waiting() {
+    let rig = Rig::start(|s| {
+        s.tuning.idle = secs(100.0);
+        s.classes = profiles(&[voice(1.0, &[])]);
+    })
+    .await;
+    rig.chat("big").await;
+    let acq = rig.spawn_acquire("voice", Vram::Mib(7000), true, "gpu-tts");
+    tokio::time::sleep(secs(10.0)).await;
+    assert!(!acq.is_finished());
+    let st = rig.status().await;
+    assert!(st.queue[0].why.contains("max_wait exceeded") || st.queue[0].why.contains("100s idle"), "{}", st.queue[0].why);
+    acq.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn in_flight_llm_requests_finish_before_voice_preempts() {
+    let rig = Rig::start(|s| {
+        s.tuning.idle = secs(100.0);
+        s.classes = profiles(&[voice(0.5, &["llm"])]);
+    })
+    .await;
+    let busy = rig.spawn_chat_with("big", 10, ms(300)); // ~3 s of generation
+    rig.wait_for(|st, _| st.inflight_llm == 1).await;
+    let acq = rig.spawn_acquire("voice", Vram::Mib(7000), true, "gpu-tts");
+    let lease = granted(acq).await;
+    assert!(busy.is_finished());
+    drop(lease);
+}
+
+#[tokio::test(start_paused = true)]
+async fn max_wait_asks_preempted_profiles_to_yield_even_at_equal_priority() {
+    let rig = Rig::start(|s| s.classes = profiles(&[voice(1.0, &["interactive"])])).await;
+    let holder = rig.lease("interactive", 20000, true, "render").await;
+    let acq = rig.spawn_acquire("voice", Vram::Mib(7000), true, "gpu-tts");
+    tokio::time::sleep(secs(0.5)).await;
+    assert!(!holder.yield_requested()); // same priority: not asked before max_wait
+    rig.wait_for(|_, _| holder.yield_requested()).await;
+    drop(holder);
+    drop(granted(acq).await);
 }
 
 #[test]
