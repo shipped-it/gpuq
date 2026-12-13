@@ -78,7 +78,22 @@ pub struct Api {
     ping: Duration,
     yield_signal: Option<String>,
     desktop: Option<crate::desktop::Handle>,
+    reload: Option<Reloader>,
+    procs: Option<ProcScan>,
 }
+
+/// On-demand scan of the processes that use each card: `{card: [holder, ...]}` with the
+/// holders as `gpuq scan-drm` reports them.
+pub type ProcScan = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send>> + Send + Sync,
+>;
+
+/// Re-reads the config and applies what can change without a restart; the message says
+/// what was applied and what needs a restart.
+pub type Reloader = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
+
+/// Version of the `/status` JSON layout; bumped only when a field changes meaning or goes.
+pub const STATUS_SCHEMA: u32 = 1;
 
 impl Api {
     pub fn new(arbiter: Handle, extra_status: Arc<dyn StatusExtra>) -> Self {
@@ -88,7 +103,21 @@ impl Api {
             ping: PING_INTERVAL,
             yield_signal: None,
             desktop: None,
+            reload: None,
+            procs: None,
         }
+    }
+
+    /// Serve `GET /procs`.
+    pub fn with_procs(mut self, scan: ProcScan) -> Self {
+        self.procs = Some(scan);
+        self
+    }
+
+    /// Serve `POST /reload`.
+    pub fn with_reload(mut self, reload: Reloader) -> Self {
+        self.reload = Some(reload);
+        self
     }
 
     /// Serve the desktop routes.
@@ -156,6 +185,15 @@ impl Api {
             (&Method::GET, "/status") => self.status().await,
             (&Method::GET, "/healthz") => text(StatusCode::OK, "ok"),
             (&Method::POST, "/lease") => self.lease(req).await,
+            (&Method::POST, "/release") => self.release(req).await,
+            (&Method::GET, "/procs") => self.procs().await,
+            (&Method::POST, "/reload") => match &self.reload {
+                Some(r) => match r() {
+                    Ok(msg) => json_resp(StatusCode::OK, json!({"ok": true, "message": msg})),
+                    Err(e) => json_resp(StatusCode::CONFLICT, json!({"ok": false, "error": e})),
+                },
+                None => json_resp(StatusCode::NOT_FOUND, json!({"error": "reload is not available"})),
+            },
             (&Method::GET, "/desktop") => match &self.desktop {
                 Some(d) => json_resp(
                     StatusCode::OK,
@@ -166,7 +204,7 @@ impl Api {
             (&Method::POST, "/desktop/release" | "/desktop/restore") => {
                 self.desktop_change(req).await
             }
-            (_, "/status" | "/healthz" | "/lease" | "/desktop") => json_resp(
+            (_, "/status" | "/healthz" | "/lease" | "/desktop" | "/release" | "/reload") => json_resp(
                 StatusCode::METHOD_NOT_ALLOWED,
                 json!({"error": "method not allowed"}),
             ),
@@ -195,6 +233,10 @@ impl Api {
         };
         if let (Some(obj), Value::Object(extra)) = (v.as_object_mut(), self.extra.extra().await) {
             obj.extend(extra);
+        }
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("schema".into(), json!(STATUS_SCHEMA));
+            obj.insert("version".into(), json!(env!("GPUQ_VERSION")));
         }
         json_resp(StatusCode::OK, v)
     }
@@ -243,6 +285,55 @@ impl Api {
         }
     }
 
+    /// `GET /procs`: every process with VRAM on a card, and the lease it belongs to (the
+    /// lease's `pid` or one of its descendants), or null. Runs only when asked.
+    async fn procs(&self) -> Response<RespBody> {
+        let Some(scan) = &self.procs else {
+            return json_resp(StatusCode::NOT_FOUND, json!({"error": "no card to scan"}));
+        };
+        let leases: Vec<(u32, String)> = match self.arbiter.status().await {
+            Ok(st) => st
+                .leases
+                .iter()
+                .filter_map(|l| Some((l.pid?, format!("{} {}/{}", l.id, l.class, l.name))))
+                .collect(),
+            Err(e) => return json_resp(StatusCode::SERVICE_UNAVAILABLE, json!({"error": e.to_string()})),
+        };
+        let mut found = scan().await;
+        if let Some(cards) = found.as_object_mut() {
+            for holders in cards.values_mut().filter_map(Value::as_array_mut) {
+                for h in holders.iter_mut() {
+                    let pid = h.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
+                    let lease = lease_of(pid, &leases);
+                    h["lease"] = json!(lease);
+                }
+            }
+        }
+        json_resp(StatusCode::OK, found)
+    }
+
+    /// `POST /release` with `{"id": "<lease id or name>"}`.
+    async fn release(&self, req: Request<Incoming>) -> Response<RespBody> {
+        let raw = match Limited::new(req.into_body(), MAX_REQUEST).collect().await {
+            Ok(c) => c.to_bytes(),
+            Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
+        };
+        let who = serde_json::from_slice::<Value>(&raw)
+            .ok()
+            .and_then(|v| v.get("id").and_then(Value::as_str).map(str::to_owned));
+        let Some(who) = who.filter(|w| !w.is_empty()) else {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "body must be {\"id\": \"<lease id or name>\"}"}),
+            );
+        };
+        match self.arbiter.release(&who).await {
+            Ok(Ok(msg)) => json_resp(StatusCode::OK, json!({"ok": true, "message": msg})),
+            Ok(Err(e)) => json_resp(StatusCode::NOT_FOUND, json!({"ok": false, "error": e})),
+            Err(e) => json_resp(StatusCode::SERVICE_UNAVAILABLE, json!({"error": e.to_string()})),
+        }
+    }
+
     async fn lease(&self, req: Request<Incoming>) -> Response<RespBody> {
         let bad = |msg: String| {
             json_resp(
@@ -258,7 +349,7 @@ impl Api {
             Ok(r) => r,
             Err(e) => return bad(e),
         };
-        let lease_req = match resolve_class(self.arbiter.classes(), raw_req) {
+        let lease_req = match resolve_class(&self.arbiter.classes(), raw_req) {
             Ok(r) => r,
             Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({ "error": e })),
         };
@@ -439,6 +530,23 @@ fn parse_cards(obj: &serde_json::Map<String, Value>) -> Result<CardSel, String> 
     }
 }
 
+/// The lease whose pid is `pid` or one of its ancestors (read from /proc).
+fn lease_of(pid: u32, leases: &[(u32, String)]) -> Option<String> {
+    let mut p = pid;
+    for _ in 0..64 {
+        if p <= 1 {
+            return None;
+        }
+        if let Some((_, l)) = leases.iter().find(|(lp, _)| *lp == p) {
+            return Some(l.clone());
+        }
+        let stat = std::fs::read_to_string(format!("/proc/{p}/stat")).ok()?;
+        // pid (comm) state ppid ...: comm may hold spaces, so split after the last ')'.
+        p = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()?;
+    }
+    None
+}
+
 fn no_desktop() -> Response<RespBody> {
     json_resp(
         StatusCode::NOT_FOUND,
@@ -526,6 +634,10 @@ async fn lease_stream(
     let mut yielded = false;
     loop {
         tokio::select! {
+            _ = lease.revoked() => {
+                let _ = emit(&tx, json!({"event": "revoked"})).await;
+                return;
+            }
             _ = lease.yield_wanted(), if !yielded => {
                 yielded = true;
                 if !emit(&tx, json!({"event": "yield"})).await {

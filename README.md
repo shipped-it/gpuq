@@ -156,7 +156,11 @@ cards with room. `--vram` applies to each card.
 Other commands:
 
 ```
-gpuq status          show the current lease holders and the queue
+gpuq status          show the current lease holders and the queue (--json: stable, schema 1)
+gpuq why ID|NAME     what a lease holds or a queued job waits for, and why
+gpuq procs           processes using VRAM on each card, and their lease (or none)
+gpuq release ID|NAME end someone's lease, or drop a queued job
+gpuq reload          re-read the config without a restart (also on SIGHUP)
 gpuq hold            hold the GPU until interrupted
 gpuq check-config    validate the configuration and read the GPUs
 gpuq daemon          run the scheduler
@@ -184,7 +188,6 @@ gpuq desktop restore         give the desktop back now
 - Web UI
 - Foreground and game detection
 - Prometheus metrics
-- Configuration reload
 - Intel VRAM probe
 
 See [docs/roadmap.md](docs/roadmap.md).

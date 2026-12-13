@@ -53,6 +53,8 @@ pub enum Event {
     Ping,
     Granted(Grant),
     Yield,
+    /// Someone else released the lease (`gpuq release`).
+    Revoked,
     Unknown,
 }
 
@@ -206,6 +208,7 @@ fn parse_event(raw: &[u8]) -> Event {
         Some("queued") => Event::Queued,
         Some("ping") => Event::Ping,
         Some("yield") => Event::Yield,
+        Some("revoked") => Event::Revoked,
         Some("granted") => match v.get("id").and_then(Value::as_str) {
             Some(id) => Event::Granted(Grant {
                 id: id.to_owned(),

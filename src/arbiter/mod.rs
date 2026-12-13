@@ -296,6 +296,8 @@ pub struct Tuning {
     pub whole_card_baseline_mib: Mib,
     /// Pause after the offload hook before VRAM is measured again.
     pub offload_settle: Duration,
+    /// Keep per-class queue wait statistics for `status` (off by default).
+    pub wait_stats: bool,
 }
 
 impl Tuning {
@@ -341,6 +343,7 @@ impl Default for Tuning {
             driver_settle: Duration::from_secs(2),
             whole_card_baseline_mib: 512,
             offload_settle: Duration::from_secs(3),
+            wait_stats: false,
         }
     }
 }
@@ -587,6 +590,20 @@ pub struct QueueStatus {
     pub wait_s: u64,
     /// Why it is still waiting.
     pub why: String,
+    /// Its class's `max_wait`, if any, and whether it has run out.
+    pub max_wait_s: Option<u64>,
+    pub overdue: bool,
+}
+
+/// Queue waits per class since the start, kept when `[api] wait_stats = true`.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct WaitStats {
+    pub count: u64,
+    pub total_s: f64,
+    pub max_s: f64,
+    pub last_s: f64,
+    /// Waits longer than the class's `max_wait`.
+    pub over_max_wait: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -636,6 +653,9 @@ pub struct Status {
     pub llm_cards: Vec<String>,
     /// LLM requests waiting because a more important class is using another model.
     pub model_hold: Option<ModelHold>,
+    /// Per class, when `[api] wait_stats = true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_stats: Option<BTreeMap<String, WaitStats>>,
 }
 
 /// Requests held so the backend stays on the model a more important class uses.
@@ -674,6 +694,10 @@ enum Msg {
     /// A waiter (LLM request or job) went away before it was served.
     Cancel(u64),
     Release(String),
+    /// `gpuq release <id|name>`.
+    Revoke(String, oneshot::Sender<Result<String, String>>),
+    /// New classes and tuning from a config reload.
+    Reload(Box<(Classes, Tuning)>),
     Status(oneshot::Sender<Status>),
     Wake,
     /// A line for the history, sent by an effect while it runs.
@@ -687,6 +711,7 @@ struct Granted {
     cards: Vec<String>,
     env: Vec<(String, String)>,
     yield_rx: watch::Receiver<bool>,
+    revoke_rx: watch::Receiver<bool>,
 }
 
 /// What the handle knows about a card, to check requests before they queue.
@@ -702,7 +727,7 @@ struct CardInfo {
 #[derive(Clone)]
 pub struct Handle {
     tx: mpsc::UnboundedSender<Msg>,
-    classes: Arc<Classes>,
+    classes: Arc<std::sync::RwLock<Arc<Classes>>>,
     /// Cards in config order.
     cards: Arc<Vec<CardInfo>>,
     ids: Arc<std::sync::atomic::AtomicU64>,
@@ -745,7 +770,7 @@ pub fn spawn_cards(
     let (tx, rx) = mpsc::unbounded_channel();
     let handle = Handle {
         tx: tx.clone(),
-        classes: Arc::new(settings.classes.clone()),
+        classes: Arc::new(std::sync::RwLock::new(Arc::new(settings.classes.clone()))),
         cards: Arc::new(
             cards
                 .iter()
@@ -766,8 +791,8 @@ pub fn spawn_cards(
 }
 
 impl Handle {
-    pub fn classes(&self) -> &Classes {
-        &self.classes
+    pub fn classes(&self) -> Arc<Classes> {
+        self.classes.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Card names in config order; the first is the primary card.
@@ -880,8 +905,24 @@ impl Handle {
             vram,
             yieldable,
             yield_rx: granted.yield_rx,
+            revoke_rx: granted.revoke_rx,
             tx: self.tx.clone(),
         })
+    }
+
+    /// End a lease (by id or unique name) or drop a queued job (by name).
+    pub async fn release(&self, who: &str) -> Result<Result<String, String>, ArbiterError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Msg::Revoke(who.to_owned(), reply))?;
+        rx.await.map_err(|_| ArbiterError::Closed)
+    }
+
+    /// Apply new classes and tuning (config reload). Running leases keep their grant.
+    pub fn reload(&self, mut settings: Settings) -> Result<(), ArbiterError> {
+        let names = settings.tuning.idle_wait_classes.clone();
+        settings.classes.apply_idle_wait_classes(&names);
+        *self.classes.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(settings.classes.clone());
+        self.send(Msg::Reload(Box::new((settings.classes, settings.tuning))))
     }
 
     pub async fn status(&self) -> Result<Status, ArbiterError> {
@@ -946,10 +987,19 @@ pub struct Lease {
     vram: Vram,
     yieldable: bool,
     yield_rx: watch::Receiver<bool>,
+    revoke_rx: watch::Receiver<bool>,
     tx: mpsc::UnboundedSender<Msg>,
 }
 
 impl Lease {
+    /// Resolves once someone else released this lease (`gpuq release`); never otherwise.
+    pub async fn revoked(&self) {
+        let mut rx = self.revoke_rx.clone();
+        if rx.wait_for(|r| *r).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }

@@ -29,6 +29,122 @@ pub async fn status(addr: &str, json: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `gpuq why <lease id | name | class>`: what a lease or queued job is doing, from `/status`.
+pub async fn why(addr: &str, who: &str) -> ExitCode {
+    let st = match client::get_json(addr, "/status").await {
+        Ok(st) => st,
+        Err(ClientError::Down(_)) => {
+            say(&format!("gpuq is not running ({addr})"));
+            return ExitCode::from(EX_UNAVAILABLE);
+        }
+        Err(e) => {
+            say(&e.to_string());
+            return ExitCode::FAILURE;
+        }
+    };
+    let text = explain(&st, who);
+    if text.is_empty() {
+        say(&format!("no lease or queued job matches {who:?} (see `gpuq status`)"));
+        return ExitCode::FAILURE;
+    }
+    print!("{text}");
+    ExitCode::SUCCESS
+}
+
+/// `gpuq procs`.
+pub async fn procs(addr: &str, json: bool) -> ExitCode {
+    let v = match client::get_json(addr, "/procs").await {
+        Ok(v) => v,
+        Err(ClientError::Down(_)) => {
+            say(&format!("gpuq is not running ({addr})"));
+            return ExitCode::from(EX_UNAVAILABLE);
+        }
+        Err(e) => {
+            say(&e.to_string());
+            return ExitCode::FAILURE;
+        }
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        return ExitCode::SUCCESS;
+    }
+    for (card, holders) in v.as_object().into_iter().flatten() {
+        if let Some(e) = holders.get("error").and_then(Value::as_str) {
+            println!("{card}: cannot scan: {e}");
+            continue;
+        }
+        let (mut leased, mut other) = (0, 0);
+        for h in arr_of(holders) {
+            let mib = n(h, "vram_mib");
+            let lease = h.get("lease").and_then(Value::as_str);
+            match lease {
+                Some(_) => leased += mib,
+                None => other += mib,
+            }
+            println!(
+                "{card} {:>7} {:<16} {:>6} MiB  {}",
+                n(h, "pid"),
+                s(h, "comm"),
+                mib,
+                lease.unwrap_or("no lease")
+            );
+        }
+        println!("{card}: {leased} MiB under leases, {other} MiB without a lease");
+    }
+    ExitCode::SUCCESS
+}
+
+fn arr_of(v: &Value) -> &[Value] {
+    v.as_array().map_or(&[], Vec::as_slice)
+}
+
+fn explain(st: &Value, who: &str) -> String {
+    let hit = |v: &Value| s(v, "id") == who || s(v, "name") == who || s(v, "class") == who;
+    let mut out = String::new();
+    for l in arr(st, "leases").iter().filter(|l| hit(l)) {
+        let waiting: Vec<String> = arr(st, "queue")
+            .iter()
+            .map(|w| format!("{}/{}", s(w, "class"), s(w, "name")))
+            .collect();
+        out.push_str(&format!(
+            "{} {}/{}: holds {} ({} declared) for {}{}{}\n",
+            s(l, "id"),
+            s(l, "class"),
+            s(l, "name"),
+            s(l, "card"),
+            s(l, "vram"),
+            age(n(l, "age_s")),
+            if l.get("yield_requested").and_then(Value::as_bool) == Some(true) {
+                ", asked to yield"
+            } else if l.get("yieldable").and_then(Value::as_bool) == Some(true) {
+                ", yieldable"
+            } else {
+                ", not yieldable"
+            },
+            if waiting.is_empty() {
+                String::new()
+            } else {
+                format!("; waiting: {}", waiting.join(", "))
+            }
+        ));
+    }
+    for w in arr(st, "queue").iter().filter(|w| hit(w)) {
+        let max = w
+            .get("max_wait_s")
+            .and_then(Value::as_u64)
+            .map_or(String::new(), |m| format!(" (max_wait {m}s{})", if w.get("overdue").and_then(Value::as_bool) == Some(true) { ", passed" } else { "" }));
+        out.push_str(&format!(
+            "queued {} {}/{} for {}{max}: {}\n",
+            s(w, "kind"),
+            s(w, "class"),
+            s(w, "name"),
+            age(n(w, "wait_s")),
+            s(w, "why")
+        ));
+    }
+    out
+}
+
 fn s<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("?")
 }
@@ -148,14 +264,36 @@ fn render(st: &Value) -> String {
         put(
             "queued",
             format!(
-                "{} {}/{}{on} {vram}{}s  {}",
+                "{} {}/{}{on} {vram}{}s{}  {}",
                 s(w, "kind"),
                 s(w, "class"),
                 s(w, "name"),
                 n(w, "wait_s"),
+                if w.get("overdue").and_then(Value::as_bool) == Some(true) {
+                    " (past max_wait)"
+                } else {
+                    ""
+                },
                 s(w, "why")
             ),
         );
+    }
+    if let Some(ws) = st.get("wait_stats").and_then(Value::as_object) {
+        for (class, v) in ws {
+            let count = n(v, "count").max(1) as f64;
+            let f = |k: &str| v.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+            put(
+                "waits",
+                format!(
+                    "{class}: {} served, mean {:.0}s, max {:.0}s, last {:.0}s, {} past max_wait",
+                    n(v, "count"),
+                    f("total_s") / count,
+                    f("max_s"),
+                    f("last_s"),
+                    n(v, "over_max_wait")
+                ),
+            );
+        }
     }
     let history = arr(st, "history");
     if !history.is_empty() {

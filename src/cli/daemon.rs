@@ -381,6 +381,10 @@ async fn serve(cfg: Config, path: Option<&Path>) -> Result<(), String> {
     }
     let desktop_card = cfg.desktop_card(&specs);
     let desktop_spec = specs.iter().find(|c| c.name == desktop_card).cloned();
+    let scan_cards: Vec<(String, PathBuf, String)> = specs
+        .iter()
+        .filter_map(|c| Some((c.name.clone(), c.sysfs_root.clone(), card_pci(c, None)?)))
+        .collect();
     let cards = build_cards(specs)?;
     let Built { backend, swap } = build_backend(&cfg)?;
     let command_hook: Option<Arc<dyn OffloadHook>> = (!cfg.hooks.offload.is_empty()).then(|| {
@@ -482,7 +486,15 @@ async fn serve(cfg: Config, path: Option<&Path>) -> Result<(), String> {
         immich: immich_view.clone(),
         desktop: desktop.clone(),
     });
-    let mut api = Api::new(handle.clone(), extra).with_yield_signal(cfg.run.yield_signal.clone());
+    let current = Arc::new(std::sync::Mutex::new(cfg.clone()));
+    let reloader: crate::api::Reloader = {
+        let (h, cur, path) = (handle.clone(), current.clone(), path.map(Path::to_path_buf));
+        Arc::new(move || reload_config(path.as_deref(), &cur, &h))
+    };
+    let mut api = Api::new(handle.clone(), extra)
+        .with_yield_signal(cfg.run.yield_signal.clone())
+        .with_reload(reloader.clone())
+        .with_procs(proc_scan(scan_cards, cfg.api.procs_elevate.clone()));
     if let Some(d) = desktop {
         api = api.with_desktop(d);
     }
@@ -504,7 +516,7 @@ async fn serve(cfg: Config, path: Option<&Path>) -> Result<(), String> {
     });
 
     sd_notify_ready();
-    wait_for_signal().await;
+    wait_for_signal(reloader).await;
     tracing::info!("shutting down");
     let _ = stop_tx.send(true);
     // The Immich adapter may need to stop its container (up to 30 s) before the card is free.
@@ -523,8 +535,104 @@ async fn serve(cfg: Config, path: Option<&Path>) -> Result<(), String> {
     Ok(())
 }
 
+/// `GET /procs`: the DRM holders of each card, scanned in-process, or through `elevate`
+/// (`gpuq scan-drm`) to see other users' processes. Nothing runs until asked.
+fn proc_scan(cards: Vec<(String, PathBuf, String)>, elevate: Vec<String>) -> crate::api::ProcScan {
+    let cards = Arc::new(cards);
+    Arc::new(move || {
+        let (cards, elevate) = (cards.clone(), elevate.clone());
+        Box::pin(async move {
+            let mut out = serde_json::Map::new();
+            for (name, sysfs, pci) in cards.iter() {
+                let holders = if elevate.is_empty() {
+                    let nodes = desktop::procs::Nodes::for_pci(sysfs, pci);
+                    let scan = desktop::procs::scan(Path::new("/proc"), &nodes);
+                    serde_json::to_value(scan.holders).unwrap_or_default()
+                } else {
+                    let exe = std::env::current_exe()
+                        .map(|p| p.to_string_lossy().trim_end_matches(" (deleted)").to_owned())
+                        .unwrap_or_else(|_| "gpuq".into());
+                    let mut argv = elevate.clone();
+                    argv.extend([exe, "scan-drm".into(), "--sysfs".into()]);
+                    argv.push(sysfs.to_string_lossy().into_owned());
+                    argv.extend(["--pci".into(), pci.clone()]);
+                    match desktop::system::run(&argv, Duration::from_secs(10)).await {
+                        Ok(text) => serde_json::from_str::<Value>(&text)
+                            .ok()
+                            .and_then(|v| v.get("holders").cloned())
+                            .unwrap_or_default(),
+                        Err(e) => json!({ "error": e }),
+                    }
+                };
+                out.insert(name.clone(), holders);
+            }
+            Value::Object(out)
+        })
+    })
+}
+
+/// Re-read the config. Classes, class rules and the scheduling settings apply at once; other
+/// changes are named and need a restart.
+fn reload_config(
+    path: Option<&Path>,
+    current: &std::sync::Mutex<Config>,
+    handle: &arbiter::Handle,
+) -> Result<String, String> {
+    let new = Config::load(path).map_err(|e| e.to_string())?;
+    let mut cur = current.lock().unwrap_or_else(|e| e.into_inner());
+    // What is left different once the reloadable parts are taken from the new config.
+    let mut rest = cur.clone();
+    rest.classes = new.classes.clone();
+    rest.class = new.class.clone();
+    {
+        let (r, n) = (&mut rest.llm, &new.llm);
+        r.idle = n.idle;
+        r.idle_wait_classes = n.idle_wait_classes.clone();
+        r.gap = n.gap;
+        r.class_tuning = n.class_tuning.clone();
+        r.reload_when_idle = n.reload_when_idle;
+        r.reload_delay = n.reload_delay;
+        r.reload_slack_mib = n.reload_slack_mib;
+        r.reload_wait = n.reload_wait;
+        r.resume_grace = n.resume_grace;
+        r.batch_hold = n.batch_hold;
+        r.batch_hold_count = n.batch_hold_count;
+    }
+    let mut restart = Vec::new();
+    for (name, differs) in [
+        ("[gate]", rest.gate != new.gate),
+        ("[api]", rest.api != new.api),
+        ("[gpu]", rest.gpu != new.gpu),
+        ("[hooks]", rest.hooks != new.hooks),
+        ("[llm] backend/models/model_classes", rest.llm != new.llm),
+        ("[run]", rest.run != new.run),
+        ("[[service]]", rest.service != new.service),
+        ("[immich]", rest.immich != new.immich),
+        ("[desktop]", rest.desktop != new.desktop),
+    ] {
+        if differs {
+            restart.push(name);
+        }
+    }
+    handle
+        .reload(new.arbiter_settings())
+        .map_err(|e| e.to_string())?;
+    // Keep the running values of what was not applied, so the next reload compares right.
+    let mut applied = cur.clone();
+    applied.classes = new.classes.clone();
+    applied.class = new.class.clone();
+    applied.llm = rest.llm.clone();
+    *cur = applied;
+    let mut msg = "reloaded: classes, class rules and scheduling settings applied".to_owned();
+    if !restart.is_empty() {
+        msg.push_str(&format!("; changed but needs a restart: {}", restart.join(", ")));
+    }
+    tracing::info!("{msg}");
+    Ok(msg)
+}
+
 #[cfg(unix)]
-async fn wait_for_signal() {
+async fn wait_for_signal(reload: crate::api::Reloader) {
     use tokio::signal::unix::{signal, SignalKind};
     let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (
         signal(SignalKind::terminate()),
@@ -540,14 +648,16 @@ async fn wait_for_signal() {
             _ = term.recv() => return,
             _ = int.recv() => return,
             _ = hup.recv() => {
-                tracing::warn!("config reload is not supported yet; restart gpuq");
+                if let Err(e) = reload() {
+                    tracing::warn!("reload failed, keeping the running config: {e}");
+                }
             }
         }
     }
 }
 
 #[cfg(not(unix))]
-async fn wait_for_signal() {
+async fn wait_for_signal(_reload: crate::api::Reloader) {
     let _ = tokio::signal::ctrl_c().await;
 }
 

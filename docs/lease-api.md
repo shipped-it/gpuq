@@ -49,8 +49,9 @@ object per line:
 | `{"event":"ping"}` | Every 15 s while queued and while holding. Ignore it. |
 | `{"event":"granted","id":"...","card":"gpu0","cards":["gpu0"],"env":{},"yield_signal":"SIGUSR1"}` | Once, when the cards are yours. `cards` lists the cards you got, in grant order; `card` is the same names joined with commas (just the name for one card, never `any`). `env` is an object of variables that point your program at them, for example `{"CUDA_VISIBLE_DEVICES":"1"}` or, for two cards, `{"CUDA_VISIBLE_DEVICES":"GPU-a,GPU-b"}`; empty when the cards have none. `yield_signal` is gpuq's configured `[run] yield_signal`, for clients that pass yields on as a signal. |
 | `{"event":"yield"}` | At most once, only for yieldable leases, when something more important is waiting. |
+| `{"event":"revoked"}` | Someone ended the lease with `gpuq release` (`POST /release`). The card is no longer yours; the stream then closes. Do not reconnect with `resume_id`. `gpuq run` sends the job its yield signal (SIGTERM if not yieldable). |
 
-There is no terminal event. The stream just stays open.
+Apart from `revoked`, there is no terminal event. The stream just stays open.
 
 - Close while queued: you leave the queue.
 - Close after `granted`: the lease is released.
@@ -67,6 +68,19 @@ There is no terminal event. The stream just stays open.
 |---|---|
 | `GET /status` | JSON: arbiter state, leases, queue, `cards` (one entry per card: `name`, `device`, `state`, `llm`, `vram`), `llm_cards` (the cards the LLM holds now) and `backend` (`kind`, `models` with `state`). The top-level `state`, `device` and `vram` are the primary card's. Each lease has `card` (names joined with commas) and `cards`; each queue entry has a `card`: a name, a comma list, `any`, or `any N` for N cards. |
 | `GET /healthz` | `ok` |
+| `POST /release` | `{"id": "<lease id or name>"}`: end that lease (its client gets `revoked`), or drop a queued job by name. `{"ok": true, "message": ...}`, or 404 with `error`. |
+| `POST /reload` | Re-read the config file (same as SIGHUP). Classes, `[class.*]` rules and the scheduling settings of `[llm]` apply at once; the message names changed sections that need a restart. 409 with `error` when the new file is invalid (the running config stays). |
+| `GET /procs` | On demand only: for each card, the processes with VRAM on it (`pid`, `comm`, `cmdline`, `vram_mib`, ...) and `lease`: the lease (`id class/name`) whose `pid` is the process or one of its ancestors, or null. Without `[api] procs_elevate` gpuq sees only its own user's processes. |
+
+### Status JSON
+
+`GET /status` (and `gpuq status --json`) carries `"schema": 1` and `"version"`. Fields are only
+added within a schema; a field that changes meaning or goes away bumps `schema`. Scripts should
+read it instead of parsing `gpuq status` text. Besides the fields above: leases have `id`,
+`class`, `name` (the label), `vram`, `yieldable`, `yield_requested`, `age_s`, `pid`; queue
+entries have `kind` (`job`/`llm`), `class`, `name`, `wait_s`, `why`, `max_wait_s` and `overdue`;
+`wait_stats` (per class: `count`, `total_s`, `max_s`, `last_s`, `over_max_wait`) is present only
+with `[api] wait_stats = true`.
 
 Unknown path: 404. Wrong method: 405. Arbiter stopped: 503.
 

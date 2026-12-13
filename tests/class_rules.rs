@@ -181,3 +181,31 @@ fn aliases_resolve_to_their_class() {
     );
     assert!(bad.is_err());
 }
+
+#[tokio::test(start_paused = true)]
+async fn reload_applies_new_classes_and_rules() {
+    let rig = Rig::start(|s| s.tuning.idle = secs(100.0)).await;
+    assert!(rig.handle.classes().rules("voice").is_none());
+    let mut s = base_settings();
+    s.tuning.idle = secs(100.0);
+    s.classes = with_rules(&[voice(1.0, &["llm"])]);
+    rig.handle.reload(s).unwrap();
+    assert_eq!(rig.handle.classes().rules("voice").unwrap().max_wait, Some(secs(1.0)));
+    rig.chat("big").await;
+    let t = Instant::now();
+    drop(rig.lease("voice", 7000, true, "gpu-tts").await);
+    assert!(t.elapsed() < secs(3.0), "{:?}", t.elapsed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn wait_stats_are_kept_only_when_asked() {
+    let rig = Rig::start(|_| {}).await;
+    drop(rig.lease("interactive", 1000, false, "a").await);
+    assert!(rig.status().await.wait_stats.is_none());
+    let rig = Rig::start(|s| s.tuning.wait_stats = true).await;
+    drop(rig.lease("interactive", 1000, false, "a").await);
+    rig.chat("big").await;
+    let ws = rig.status().await.wait_stats.unwrap();
+    assert_eq!(ws["interactive"].count, 1);
+    assert_eq!(ws["llm"].count, 1);
+}

@@ -577,3 +577,35 @@ async fn card_and_cards_cannot_be_combined() {
     assert_eq!(d.rc, 2, "{}", d.err);
     assert!(d.err.contains("--card"), "{}", d.err);
 }
+
+#[tokio::test]
+async fn release_ends_a_hold_and_stops_a_run() {
+    let api = api().await;
+    let hold = gpuq(api.addr, &["hold", "--vram", "1G", "--label", "forgotten"]).spawn().unwrap();
+    assert!(
+        status_within(&api.rig, Duration::from_secs(5), |s| s
+            .leases
+            .iter()
+            .any(|l| l.name == "forgotten"))
+        .await
+    );
+    let d = run(api.addr, &["release", "forgotten"]).await;
+    assert_eq!(d.rc, 0, "{}", d.err);
+    let d = finish(hold).await;
+    assert_eq!(d.rc, 0, "{}", d.err);
+    assert!(d.err.contains("released by `gpuq release`"), "{}", d.err);
+    // A non-yieldable run gets SIGTERM and does not re-adopt.
+    let job = gpuq(api.addr, &["run", "--vram", "1G", "--name", "job", "--", "sleep", "30"])
+        .spawn()
+        .unwrap();
+    assert!(
+        status_within(&api.rig, Duration::from_secs(5), |s| s.leases.iter().any(|l| l.name == "job"))
+            .await
+    );
+    assert_eq!(run(api.addr, &["release", "job"]).await.rc, 0);
+    let d = finish(job).await;
+    assert_eq!(d.rc, 128 + 15, "{}", d.err);
+    assert!(status_within(&api.rig, Duration::from_secs(2), |s| s.leases.is_empty()).await);
+    let d = run(api.addr, &["release", "nobody"]).await;
+    assert_eq!(d.rc, 1, "{}", d.err);
+}

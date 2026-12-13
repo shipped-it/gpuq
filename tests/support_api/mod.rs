@@ -115,8 +115,15 @@ impl TestApi {
     }
 
     fn serve(&mut self, listener: TcpListener) {
-        let mut api =
-            Api::new(self.rig.handle.clone(), Arc::new(StubExtra)).with_ping_interval(self.ping);
+        let me = std::process::id();
+        let mut api = Api::new(self.rig.handle.clone(), Arc::new(StubExtra))
+            .with_ping_interval(self.ping)
+            // A fake scan: this test process holds 1500 MiB on gpu0.
+            .with_procs(Arc::new(move || {
+                Box::pin(async move {
+                    serde_json::json!({"gpu0": [{"pid": me, "comm": "test", "vram_mib": 1500}]})
+                })
+            }));
         if let Some(sig) = &self.yield_signal {
             api = api.with_yield_signal(sig.clone());
         }
@@ -177,6 +184,13 @@ impl TestApi {
         let (status, ev) = self.lease(body).await;
         assert_eq!(status, 200);
         ev
+    }
+
+    /// POST a JSON body to `path`.
+    pub async fn post(&self, path: &str, body: Value) -> (u16, Value) {
+        let r = client().post(self.url(path)).json(&body).send().await.unwrap();
+        let status = r.status().as_u16();
+        (status, r.json().await.unwrap_or(Value::Null))
     }
 
     pub async fn post_raw(&self, body: &'static str) -> (u16, Value) {

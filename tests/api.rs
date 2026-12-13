@@ -460,3 +460,66 @@ async fn a_set_needs_env_on_every_card() {
         "{v}"
     );
 }
+
+#[tokio::test]
+async fn release_revokes_a_lease_and_tells_its_client() {
+    let api = api().await;
+    let mut ev = api
+        .lease_ok(json!({"class": "batch", "vram_mib": 1000, "name": "stuck", "pid": 1}))
+        .await;
+    ev.until("granted").await;
+    let (status, body) = api.post("/release", json!({"id": "stuck"})).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["message"].as_str().unwrap().contains("released"), "{body}");
+    ev.until("revoked").await;
+    assert!(api.rig.status().await.leases.is_empty());
+    let (status, body) = api.post("/release", json!({"id": "stuck"})).await;
+    assert_eq!(status, 404, "{body}");
+    let (status, _) = api.post("/release", json!({})).await;
+    assert_eq!(status, 400);
+}
+
+#[tokio::test]
+async fn release_drops_a_queued_job() {
+    let api = api().await;
+    let mut holder = api
+        .lease_ok(json!({"class": "batch", "vram": "all", "name": "holder"}))
+        .await;
+    holder.until("granted").await;
+    let (_, mut queued) = api
+        .lease(json!({"class": "batch", "vram": "all", "name": "waiting"}))
+        .await;
+    queued.until("queued").await;
+    assert!(status_within(&api.rig, PING * 3, |s| s.queue.len() == 1).await);
+    let (status, body) = api.post("/release", json!({"id": "waiting"})).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(status_within(&api.rig, PING * 3, |s| s.queue.is_empty()).await);
+}
+
+#[tokio::test]
+async fn status_json_has_schema_and_version() {
+    let api = api().await;
+    let (status, text) = api.get("/status").await;
+    assert_eq!(status, 200);
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["schema"], 1);
+    assert!(v["version"].as_str().unwrap().starts_with(env!("CARGO_PKG_VERSION")));
+    assert!(v.get("wait_stats").is_none(), "wait stats are opt-in");
+}
+
+#[tokio::test]
+async fn procs_attributes_processes_to_leases() {
+    let api = api().await;
+    let (_, text) = api.get("/procs").await;
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["gpu0"][0]["lease"], Value::Null, "{v}");
+    // A lease whose pid is this process's parent: this process is under that lease.
+    let parent = std::os::unix::process::parent_id();
+    let mut ev = api
+        .lease_ok(json!({"class": "batch", "vram_mib": 100, "name": "owner", "pid": parent}))
+        .await;
+    ev.until("granted").await;
+    let (_, text) = api.get("/procs").await;
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert!(v["gpu0"][0]["lease"].as_str().unwrap().contains("batch/owner"), "{v}");
+}

@@ -26,7 +26,7 @@
 //! effect: a boxed future that lives inside the phase it belongs to and is polled by the loop.
 //! So `Status` and every other message is answered while an unload is under way.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -499,6 +499,8 @@ struct LeaseRec {
     vram: Vram,
     yieldable: bool,
     yield_tx: watch::Sender<bool>,
+    /// Set by `install`; true = released by someone else (`gpuq release`).
+    revoke_tx: Option<watch::Sender<bool>>,
     since: SystemTime,
     pid: Option<u32>,
     /// The cards it holds, in grant order.
@@ -600,6 +602,8 @@ struct CardState {
 }
 
 struct Actor {
+    /// Queue waits per class (only with `wait_stats`).
+    waits: BTreeMap<String, super::WaitStats>,
     classes: Classes,
     resident: Option<String>,
     t: Arc<Tuning>,
@@ -724,6 +728,7 @@ impl Actor {
             })
             .collect();
         Actor {
+            waits: BTreeMap::new(),
             classes: settings.classes,
             resident: settings.resident.filter(|r| !r.is_empty()),
             t: Arc::new(settings.tuning),
@@ -1038,6 +1043,15 @@ impl Actor {
             Msg::Acquire { id, req, reply } => self.acquire(id, req, reply),
             Msg::Cancel(id) => self.cancel(id),
             Msg::Release(id) => self.release(&id),
+            Msg::Revoke(who, reply) => {
+                let _ = reply.send(self.revoke(&who));
+            }
+            Msg::Reload(b) => {
+                let (classes, tuning) = *b;
+                self.classes = classes;
+                self.t = Arc::new(tuning);
+                self.event("config reloaded: classes and scheduling settings");
+            }
             Msg::Status(reply) => {
                 let status = self.status().await;
                 let _ = reply.send(status);
@@ -1289,12 +1303,16 @@ impl Actor {
         (lease, yield_rx): (LeaseRec, watch::Receiver<bool>),
         reply: oneshot::Sender<Granted>,
     ) {
+        let mut lease = lease;
         let id = lease.id.clone();
+        let (revoke_tx, revoke_rx) = watch::channel(false);
+        lease.revoke_tx = Some(revoke_tx);
         let granted = Granted {
             id: id.clone(),
             cards: self.names(&lease.cards),
             env: self.lease_env(&lease.cards),
             yield_rx,
+            revoke_rx,
         };
         self.leases.push(lease);
         if reply.send(granted).is_err() {
@@ -1320,6 +1338,45 @@ impl Actor {
             }
             self.inflight = self.inflight.saturating_sub(1);
             self.last_llm = Instant::now();
+        }
+    }
+
+    /// `gpuq release`: end a lease (by id, or by name when only one lease has it) or drop a
+    /// queued job (by name). The lease's client is told it was revoked.
+    fn revoke(&mut self, who: &str) -> Result<String, String> {
+        let by_name: Vec<usize> = (0..self.leases.len())
+            .filter(|&i| self.leases[i].name == who)
+            .collect();
+        let i = match self.leases.iter().position(|l| l.id == who) {
+            Some(i) => Some(i),
+            None if by_name.len() == 1 => Some(by_name[0]),
+            None if by_name.len() > 1 => {
+                return Err(format!("{} leases are named {who:?}; give the lease id", by_name.len()))
+            }
+            None => None,
+        };
+        if let Some(i) = i {
+            let lease = self.leases.remove(i);
+            if let Some(tx) = &lease.revoke_tx {
+                tx.send_replace(true);
+            }
+            let msg = format!("released {} {}/{} (gpuq release)", lease.id, lease.class, lease.name);
+            self.event(msg.clone());
+            self.after_release(lease);
+            return Ok(msg);
+        }
+        let queued: Vec<usize> = (0..self.waiters.len())
+            .filter(|&i| !self.waiters[i].is_llm() && self.waiters[i].name == who)
+            .collect();
+        match queued.as_slice() {
+            [i] => {
+                let w = self.waiters.remove(*i);
+                let msg = format!("cancelled queued {}/{} (gpuq release)", w.class, w.name);
+                self.event(msg.clone());
+                Ok(msg)
+            }
+            [] => Err(format!("no lease or queued job {who:?}")),
+            _ => Err(format!("{} queued jobs are named {who:?}", queued.len())),
         }
     }
 
@@ -1643,6 +1700,7 @@ impl Actor {
                     age_s(w.since)
                 ));
             }
+            self.note_wait(&w.class, w.queued.elapsed());
             if reply.send(()).is_ok() {
                 self.admit(w.id, &w.class, &model);
             }
@@ -2205,6 +2263,7 @@ impl Actor {
         else {
             return;
         };
+        self.note_wait(&w.class, w.queued.elapsed());
         let id = format!("L{:x}-{}", self.boot, self.next_lease);
         self.next_lease += 1;
         let (yield_tx, yield_rx) = watch::channel(false);
@@ -2217,6 +2276,7 @@ impl Actor {
             vram,
             yieldable,
             yield_tx,
+            revoke_tx: None,
             since: SystemTime::now(),
             pid,
             cards: cards.to_vec(),
@@ -2375,6 +2435,12 @@ impl Actor {
                         vram,
                         wait_s: age_s(w.since).round() as u64,
                         why: w.note.clone(),
+                        max_wait_s: self
+                            .classes
+                            .rules(&w.class)
+                            .and_then(|r| r.max_wait)
+                            .map(|d| d.as_secs()),
+                        overdue: w.overdue,
                     }
                 })
                 .collect(),
@@ -2389,6 +2455,24 @@ impl Actor {
             cards,
             llm_cards: self.names(&llm_set),
             model_hold: self.model_hold_status(),
+            wait_stats: self.t.wait_stats.then(|| self.waits.clone()),
+        }
+    }
+
+    /// Count a served waiter's queue time (with `wait_stats`).
+    fn note_wait(&mut self, class: &str, waited: Duration) {
+        if !self.t.wait_stats {
+            return;
+        }
+        let max = self.classes.rules(class).and_then(|r| r.max_wait);
+        let s = self.waits.entry(class.to_owned()).or_default();
+        let w = waited.as_secs_f64();
+        s.count += 1;
+        s.total_s += w;
+        s.max_s = s.max_s.max(w);
+        s.last_s = w;
+        if max.is_some_and(|m| waited > m) {
+            s.over_max_wait += 1;
         }
     }
 
@@ -2443,6 +2527,7 @@ impl LeaseRec {
             vram: req.vram,
             yieldable: req.yieldable,
             yield_tx,
+            revoke_tx: None,
             since: SystemTime::now(),
             pid: req.pid,
             cards,

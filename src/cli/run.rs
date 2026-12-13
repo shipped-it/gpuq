@@ -138,6 +138,15 @@ struct Session {
     cards: Vec<String>,
     env: Vec<(String, String)>,
     stream: Option<LeaseStream>,
+    /// Released by someone else: no re-adopting.
+    revoked: bool,
+}
+
+/// What gpuq asked of a held lease.
+#[derive(PartialEq)]
+enum Ask {
+    Yield,
+    Revoked,
 }
 
 impl Session {
@@ -167,6 +176,7 @@ impl Session {
                             cards,
                             env,
                             stream: Some(stream),
+                            revoked: false,
                         });
                     }
                     Ok(Some(_)) => {}
@@ -185,11 +195,19 @@ impl Session {
 
     /// Resolves when gpuq asks the lease to yield. Meanwhile it reads pings and, if the
     /// connection is lost, re-adopts the lease with `resume_id` every 2 s. Cancel safe.
-    async fn wait_yield(&mut self) {
+    async fn wait_yield(&mut self) -> Ask {
         loop {
+            if self.revoked {
+                return std::future::pending().await;
+            }
             if let Some(stream) = self.stream.as_mut() {
                 match stream.next().await {
-                    Ok(Some(Event::Yield)) => return,
+                    Ok(Some(Event::Yield)) => return Ask::Yield,
+                    Ok(Some(Event::Revoked)) => {
+                        self.stream = None;
+                        self.revoked = true;
+                        return Ask::Revoked;
+                    }
                     Ok(Some(_)) => continue,
                     Ok(None) | Err(_) => {
                         self.stream = None;
@@ -234,7 +252,7 @@ impl Session {
 }
 
 /// `wait_yield` for a session that may not exist (fallback mode).
-async fn yield_of(session: &mut Option<Session>) {
+async fn yield_of(session: &mut Option<Session>) -> Ask {
     match session {
         Some(s) => s.wait_yield().await,
         None => std::future::pending().await,
@@ -410,11 +428,19 @@ pub async fn run(addr: &str, a: RunArgs) -> ExitCode {
                     let _ = kill(pid, sig);
                 }
             }
-            _ = yield_of(&mut session) => {
+            ask = yield_of(&mut session) => {
                 if let Some(f) = &yield_file {
                     let _ = std::fs::write(f, b"");
                 }
-                if a.yieldable {
+                if ask == Ask::Revoked {
+                    // The card is no longer ours: ask the job to stop like a yield, or with
+                    // SIGTERM when it cannot yield.
+                    let sig = if a.yieldable { yield_sig } else { Signal::SIGTERM };
+                    if let Some(pid) = pid {
+                        let _ = kill(pid, sig);
+                        say(&format!("lease released by `gpuq release`: sent {sig} to {pid}"));
+                    }
+                } else if a.yieldable {
                     if let Some(pid) = pid {
                         let _ = kill(pid, yield_sig);
                         say(&format!("asked to yield: sent {yield_sig} to {pid}"));
@@ -481,7 +507,12 @@ pub async fn hold(addr: &str, a: HoldArgs) -> ExitCode {
     loop {
         tokio::select! {
             _ = sigs.recv() => return ExitCode::SUCCESS,
-            _ = session.wait_yield() => {}
+            ask = session.wait_yield() => {
+                if ask == Ask::Revoked {
+                    say("released by `gpuq release`");
+                    return ExitCode::SUCCESS;
+                }
+            }
         }
     }
 }

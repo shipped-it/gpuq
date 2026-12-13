@@ -157,6 +157,11 @@ impl Default for Gate {
 pub struct Api {
     pub host: String,
     pub port: u16,
+    /// Keep per-class queue wait statistics and show them in `status` (off by default).
+    pub wait_stats: bool,
+    /// Prefix for the on-demand `/procs` scan of other users' processes, e.g.
+    /// `["sudo", "-n"]`; empty: scan as gpuq's own user (sees only its processes).
+    pub procs_elevate: Vec<String>,
 }
 
 impl Default for Api {
@@ -164,6 +169,8 @@ impl Default for Api {
         Api {
             host: "127.0.0.1".into(),
             port: 9390,
+            wait_stats: false,
+            procs_elevate: Vec::new(),
         }
     }
 }
@@ -759,6 +766,7 @@ impl Config {
             driver_settle: self.gpu.driver_settle,
             whole_card_baseline_mib: self.gpu.whole_card_baseline_mib,
             offload_settle: self.hooks.offload_settle,
+            wait_stats: self.api.wait_stats,
         };
         let llm = LlmPlan {
             cards: l.card.as_ref().map(CardList::names).unwrap_or_default(),

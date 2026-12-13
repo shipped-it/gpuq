@@ -35,6 +35,8 @@ loopback: anyone who can reach it can take the card.
 |---|---|---|
 | `host` | `"127.0.0.1"` | Listen address. |
 | `port` | `9390` | Listen port. CLI: `--api HOST:PORT` or env `GPUQ_API`. |
+| `wait_stats` | `false` | Keep per-class queue wait statistics (count, mean, max, last, waits past `max_wait`) and show them in `status`. Costs nothing while off. |
+| `procs_elevate` | `[]` | Prefix for the on-demand `gpuq procs` scan, e.g. `["sudo", "-n"]`, to see other users' processes. Empty: gpuq scans as its own user. Nothing is scanned until asked. |
 
 ## [gpu]
 

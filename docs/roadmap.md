@@ -48,8 +48,9 @@ readings, unload and load durations. `GET /status` has most of the data already.
 
 ## Config reload
 
-SIGHUP is logged and ignored; changes need a restart. A reload should swap classes, tuning and
-services without dropping live leases. Changing listen ports will keep needing a restart.
+`gpuq reload` (or SIGHUP) applies classes, `[class.*]` rules and the `[llm]` scheduling
+settings without dropping live leases. Still to do: services, the gate's model classes and the
+backend; listen ports will keep needing a restart.
 
 ## Intel VRAM probe
 

@@ -25,6 +25,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser, Subcommand};
+use serde_json::json;
 
 use crate::arbiter::Vram;
 
@@ -86,6 +87,27 @@ enum Cmd {
     Run(run::RunArgs),
     /// Hold a lease until Ctrl-C.
     Hold(run::HoldArgs),
+    /// End someone's lease (by lease id, or by name when only one lease has it), or drop a
+    /// queued job by name. Its `gpuq run` asks the job to stop.
+    Release {
+        /// Lease id (from `gpuq status`) or name.
+        lease: String,
+    },
+    /// List the processes using VRAM on each card and the lease each belongs to, so GPU use
+    /// without a lease shows up. Scans once, when asked.
+    Procs {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Explain a lease or queued job: what it holds or waits for, and why.
+    Why {
+        /// Lease id, name or class.
+        who: String,
+    },
+    /// Re-read the config and apply classes and scheduling settings without a restart
+    /// (the same as SIGHUP). Says which changes need a restart.
+    Reload,
     /// Show or change what gpuq does with the desktop ([desktop] in the config).
     Desktop {
         #[command(subcommand)]
@@ -118,6 +140,10 @@ pub fn main() -> ExitCode {
         Cmd::Status { json } => block_on(status::status(&api, json)),
         Cmd::Run(args) => block_on(run::run(&api, args)),
         Cmd::Hold(args) => block_on(run::hold(&api, args)),
+        Cmd::Release { lease } => block_on(simple(&api, "/release", json!({ "id": lease }))),
+        Cmd::Reload => block_on(simple(&api, "/reload", json!({}))),
+        Cmd::Why { who } => block_on(status::why(&api, &who)),
+        Cmd::Procs { json } => block_on(status::procs(&api, json)),
         Cmd::Desktop { action } => block_on(desktop::desktop(&api, action)),
         Cmd::ScanDrm { sysfs, pci } => desktop::scan_drm(&sysfs, &pci),
     }
@@ -131,6 +157,28 @@ fn block_on(fut: impl std::future::Future<Output = ExitCode>) -> ExitCode {
         Ok(rt) => rt.block_on(fut),
         Err(e) => {
             say(&format!("cannot start the runtime: {e}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// POST a small request and print its `message`, or its error.
+async fn simple(addr: &str, path: &str, body: serde_json::Value) -> ExitCode {
+    match client::post_json(addr, path, &body).await {
+        Ok((_, v)) if v.get("ok").and_then(serde_json::Value::as_bool) == Some(true) => {
+            println!("{}", v.get("message").and_then(|m| m.as_str()).unwrap_or("ok"));
+            ExitCode::SUCCESS
+        }
+        Ok((_, v)) => {
+            say(v.get("error").and_then(|m| m.as_str()).unwrap_or("refused"));
+            ExitCode::FAILURE
+        }
+        Err(client::ClientError::Down(_)) => {
+            say(&format!("gpuq is not running ({addr})"));
+            ExitCode::from(EX_UNAVAILABLE)
+        }
+        Err(e) => {
+            say(&e.to_string());
             ExitCode::FAILURE
         }
     }
