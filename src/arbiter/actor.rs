@@ -458,7 +458,7 @@ struct Waiter {
     held_at: Option<Instant>,
     /// Held because a more important class uses another model (see `model_hold`).
     model_held: bool,
-    /// Its profile's `max_wait` ran out (logged once).
+    /// Its class's `max_wait` ran out (logged once).
     overdue: bool,
     /// When it queued, on the scheduler's clock (for `max_wait`).
     queued: Instant,
@@ -1515,7 +1515,7 @@ impl Actor {
     }
 
     /// How long the LLM must have been quiet before `job` may take the card.
-    /// Decided by the profile's `wait_for_llm_idle` field, never by its name.
+    /// Decided by the class's `wait_for_llm_idle` field, never by its name.
     fn required_idle(&self, class: &str, prio: u32) -> Duration {
         match self.classes.idle_wait(class) {
             IdleWait::Idle => self.t.idle,
@@ -1527,11 +1527,11 @@ impl Actor {
         }
     }
 
-    /// Whether waiter `idx` has waited longer than its profile's `max_wait`. Logs it once,
+    /// Whether waiter `idx` has waited longer than its class's `max_wait`. Logs it once,
     /// and otherwise asks for a pass when the time runs out.
     fn check_overdue(&mut self, idx: usize) -> bool {
         let w = &self.waiters[idx];
-        let Some(max) = self.classes.profile(&w.class).and_then(|p| p.max_wait) else {
+        let Some(max) = self.classes.rules(&w.class).and_then(|p| p.max_wait) else {
             return false;
         };
         let waited = w.queued.elapsed();
@@ -1541,7 +1541,7 @@ impl Actor {
         }
         if !w.overdue {
             let msg = format!(
-                "{}/{} waited past max_wait ({:.0}s): pushing out what its profile preempts",
+                "{}/{} waited past max_wait ({:.0}s): pushing out what its class preempts",
                 w.class,
                 w.name,
                 max.as_secs_f64()
@@ -1552,17 +1552,17 @@ impl Actor {
         true
     }
 
-    /// Whether waiter `idx`'s profile may push out `what` (a profile name or "llm").
+    /// Whether waiter `idx`'s class may push out `what` (a class or "llm").
     fn preempts(&self, idx: usize, what: &str) -> bool {
         self.classes
-            .profile(&self.waiters[idx].class)
+            .rules(&self.waiters[idx].class)
             .is_some_and(|p| p.preempts.iter().any(|x| x == what))
     }
 
-    /// Past max_wait: ask yieldable leases of the profiles waiter `idx` preempts to yield,
+    /// Past max_wait: ask yieldable leases of the classes waiter `idx` preempts to yield,
     /// whatever their priority.
     fn yield_preempted(&mut self, card: usize, idx: usize) {
-        let Some(p) = self.classes.profile(&self.waiters[idx].class) else {
+        let Some(p) = self.classes.rules(&self.waiters[idx].class) else {
             return;
         };
         let on = self.on(card);

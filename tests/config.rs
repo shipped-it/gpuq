@@ -836,18 +836,18 @@ fn service_examples_are_valid() {
 }
 
 #[test]
-fn profiles_parse_with_explicit_fields() {
-    use gpuq::arbiter::{IdleWait, ProfileVram};
+fn class_rules_parse_with_explicit_fields() {
+    use gpuq::arbiter::{IdleWait, ClassVram};
     let cfg = parse(
         r#"
 [classes]
 recorder = 0
 
-[profile.interactive]
+[class.interactive]
 aliases = ["comfyui"]
 wait_for_llm_idle = "gap"
 
-[profile.voice]
+[class.voice]
 priority = 2
 wait_for_llm_idle = "2m"
 max_wait = "20s"
@@ -855,26 +855,26 @@ preempts = ["llm", "batch"]
 yieldable = true
 vram = "8G"
 
-[profile.batch]
+[class.batch]
 wait_for_llm_idle = "idle"
 max_wait = "6h"
 
-[profile.sweep]
+[class.sweep]
 priority = 4
 vram = "measure"
 "#,
     )
     .unwrap();
     let c = cfg.classes();
-    let voice = c.profile("voice").unwrap();
+    let voice = c.rules("voice").unwrap();
     assert_eq!(voice.prio, 2);
     assert_eq!(voice.idle, IdleWait::For(Duration::from_secs(120)));
     assert_eq!(voice.max_wait, Some(Duration::from_secs(20)));
     assert_eq!(voice.preempts, ["llm", "batch"]);
     assert_eq!(voice.yieldable, Some(true));
-    assert_eq!(voice.vram, Some(ProfileVram::Declared(Vram::Mib(8192))));
-    assert_eq!(c.profile("sweep").unwrap().vram, Some(ProfileVram::Measure));
-    assert_eq!(c.profile("batch").unwrap().max_wait, Some(Duration::from_secs(6 * 3600)));
+    assert_eq!(voice.vram, Some(ClassVram::Declared(Vram::Mib(8192))));
+    assert_eq!(c.rules("sweep").unwrap().vram, Some(ClassVram::Measure));
+    assert_eq!(c.rules("batch").unwrap().max_wait, Some(Duration::from_secs(6 * 3600)));
     assert_eq!(c.idle_wait("interactive"), IdleWait::Gap);
     assert_eq!(c.resolve("comfyui"), Some(("interactive", true)));
     assert_eq!(c.job_prio("recorder"), 0);
@@ -884,19 +884,19 @@ vram = "measure"
 }
 
 #[test]
-fn bad_profiles_are_rejected() {
-    assert!(err_text("[profile.voice]\nmax_wait = \"20s\"\n").contains("needs a priority"));
-    assert!(err_text("[profile.x]\npriority = 2\npreempts = [\"ghost\"]\n").contains("ghost"));
-    assert!(err_text("[profile.x]\npriority = 2\nvram = \"lots\"\n").contains("vram"));
-    assert!(err_text("[profile.x]\npriority = 2\nmax_wait = \"20x\"\n").contains("20x"));
-    assert!(err_text("[profile.x]\npriority = 2\nwait_for_llm_idle = \"soon\"\n")
+fn bad_class_rules_are_rejected() {
+    assert!(err_text("[class.voice]\nmax_wait = \"20s\"\n").contains("needs a priority"));
+    assert!(err_text("[class.x]\npriority = 2\npreempts = [\"ghost\"]\n").contains("ghost"));
+    assert!(err_text("[class.x]\npriority = 2\nvram = \"lots\"\n").contains("vram"));
+    assert!(err_text("[class.x]\npriority = 2\nmax_wait = \"20x\"\n").contains("20x"));
+    assert!(err_text("[class.x]\npriority = 2\nwait_for_llm_idle = \"soon\"\n")
         .contains("wait_for_llm_idle"));
-    assert!(err_text("[profile.x]\npriority = 2\nbogus = 1\n").contains("bogus"));
+    assert!(err_text("[class.x]\npriority = 2\nbogus = 1\n").contains("bogus"));
     // an alias may not shadow a real class
-    assert!(err_text("[classes]\ncomfyui = 2\n[profile.interactive]\naliases = [\"comfyui\"]\n")
+    assert!(err_text("[classes]\ncomfyui = 2\n[class.interactive]\naliases = [\"comfyui\"]\n")
         .contains("comfyui"));
-    // services and model mappings must name a profile
+    // services and model mappings must name a class
     assert!(err_text("[llm.model_classes]\n\"m\" = \"ghost\"\n").contains("ghost"));
-    // a profile-only name is a valid reference
-    assert!(parse("[profile.voice]\npriority = 2\n[llm.model_classes]\n\"m\" = \"voice\"\n").is_ok());
+    // a name only in [class.*] is a valid reference
+    assert!(parse("[class.voice]\npriority = 2\n[llm.model_classes]\n\"m\" = \"voice\"\n").is_ok());
 }

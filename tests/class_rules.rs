@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Martin Dolez
 
-//! Profiles: behaviour comes from explicit fields, never from the profile's name.
+//! Class rules: behaviour comes from explicit fields, never from the class name.
 
 mod common;
 
@@ -9,11 +9,11 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use common::*;
-use gpuq::arbiter::{Classes, IdleWait, Profile, Vram};
+use gpuq::arbiter::{Classes, IdleWait, ClassRules, Vram};
 use tokio::time::Instant;
 
-fn profiles(extra: &[(&str, Profile)]) -> Classes {
-    let mut p: BTreeMap<String, Profile> = [
+fn with_rules(extra: &[(&str, ClassRules)]) -> Classes {
+    let mut p: BTreeMap<String, ClassRules> = [
         ("realtime", 0),
         ("llm", 1),
         ("interactive", 2),
@@ -24,9 +24,9 @@ fn profiles(extra: &[(&str, Profile)]) -> Classes {
     .map(|(k, v)| {
         (
             k.to_owned(),
-            Profile {
+            ClassRules {
                 prio: v,
-                ..Profile::default()
+                ..ClassRules::default()
             },
         )
     })
@@ -35,20 +35,20 @@ fn profiles(extra: &[(&str, Profile)]) -> Classes {
         p.insert((*k).to_owned(), v.clone());
     }
     let aliases = [("comfyui".to_owned(), "interactive".to_owned())].into();
-    Classes::with_profiles(p, aliases).unwrap()
+    Classes::with_rules(p, aliases).unwrap()
 }
 
 #[tokio::test(start_paused = true)]
 async fn idle_wait_comes_from_the_field_not_the_name() {
-    // "batch" is in idle_wait_classes, but its profile says: no idle wait.
+    // "batch" is in idle_wait_classes, but its class says: no idle wait.
     let rig = Rig::start(|s| {
         s.tuning.idle = secs(60.0);
-        s.classes = profiles(&[(
+        s.classes = with_rules(&[(
             "batch",
-            Profile {
+            ClassRules {
                 prio: 4,
                 idle: IdleWait::For(Duration::ZERO),
-                ..Profile::default()
+                ..ClassRules::default()
             },
         )]);
     })
@@ -62,15 +62,15 @@ async fn idle_wait_comes_from_the_field_not_the_name() {
 
 #[tokio::test(start_paused = true)]
 async fn any_name_can_ask_for_the_full_idle_wait() {
-    // A made-up profile not in idle_wait_classes waits the full idle time when it says so.
+    // A made-up class not in idle_wait_classes waits the full idle time when it says so.
     let rig = Rig::start(|s| {
         s.tuning.idle = secs(3.0);
-        s.classes = profiles(&[(
+        s.classes = with_rules(&[(
             "sweep",
-            Profile {
+            ClassRules {
                 prio: 2,
                 idle: IdleWait::Idle,
-                ..Profile::default()
+                ..ClassRules::default()
             },
         )]);
     })
@@ -84,7 +84,7 @@ async fn any_name_can_ask_for_the_full_idle_wait() {
 
 #[tokio::test(start_paused = true)]
 async fn idle_wait_classes_still_work_as_shorthand() {
-    // Default tuning lists background and batch: their profiles wait the idle time.
+    // Default tuning lists background and batch: their classes wait the idle time.
     let rig = Rig::start(|s| s.tuning.idle = secs(3.0)).await;
     assert_eq!(rig.handle.classes().idle_wait("batch"), IdleWait::Idle);
     assert_eq!(rig.handle.classes().idle_wait("interactive"), IdleWait::Auto);
@@ -95,16 +95,16 @@ async fn idle_wait_classes_still_work_as_shorthand() {
     drop(lease);
 }
 
-fn voice(max_wait: f64, preempts: &[&str]) -> (&'static str, Profile) {
+fn voice(max_wait: f64, preempts: &[&str]) -> (&'static str, ClassRules) {
     (
         "voice",
-        Profile {
+        ClassRules {
             prio: 2,
             idle: IdleWait::Idle,
             max_wait: Some(secs(max_wait)),
             preempts: preempts.iter().map(|s| (*s).to_owned()).collect(),
             yieldable: Some(true),
-            ..Profile::default()
+            ..ClassRules::default()
         },
     )
 }
@@ -114,7 +114,7 @@ async fn max_wait_preempts_an_idle_llm() {
     // Voice would wait the 100 s idle time; past max_wait (1 s) only the gap counts.
     let rig = Rig::start(|s| {
         s.tuning.idle = secs(100.0);
-        s.classes = profiles(&[voice(1.0, &["llm"])]);
+        s.classes = with_rules(&[voice(1.0, &["llm"])]);
     })
     .await;
     rig.chat("big").await;
@@ -130,7 +130,7 @@ async fn max_wait_preempts_an_idle_llm() {
 async fn max_wait_without_llm_in_preempts_keeps_waiting() {
     let rig = Rig::start(|s| {
         s.tuning.idle = secs(100.0);
-        s.classes = profiles(&[voice(1.0, &[])]);
+        s.classes = with_rules(&[voice(1.0, &[])]);
     })
     .await;
     rig.chat("big").await;
@@ -146,7 +146,7 @@ async fn max_wait_without_llm_in_preempts_keeps_waiting() {
 async fn in_flight_llm_requests_finish_before_voice_preempts() {
     let rig = Rig::start(|s| {
         s.tuning.idle = secs(100.0);
-        s.classes = profiles(&[voice(0.5, &["llm"])]);
+        s.classes = with_rules(&[voice(0.5, &["llm"])]);
     })
     .await;
     let busy = rig.spawn_chat_with("big", 10, ms(300)); // ~3 s of generation
@@ -158,8 +158,8 @@ async fn in_flight_llm_requests_finish_before_voice_preempts() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn max_wait_asks_preempted_profiles_to_yield_even_at_equal_priority() {
-    let rig = Rig::start(|s| s.classes = profiles(&[voice(1.0, &["interactive"])])).await;
+async fn max_wait_asks_preempted_classes_to_yield_even_at_equal_priority() {
+    let rig = Rig::start(|s| s.classes = with_rules(&[voice(1.0, &["interactive"])])).await;
     let holder = rig.lease("interactive", 20000, true, "render").await;
     let acq = rig.spawn_acquire("voice", Vram::Mib(7000), true, "gpu-tts");
     tokio::time::sleep(secs(0.5)).await;
@@ -170,13 +170,13 @@ async fn max_wait_asks_preempted_profiles_to_yield_even_at_equal_priority() {
 }
 
 #[test]
-fn aliases_resolve_to_their_profile() {
-    let c = profiles(&[]);
+fn aliases_resolve_to_their_class() {
+    let c = with_rules(&[]);
     assert_eq!(c.resolve("comfyui"), Some(("interactive", true)));
     assert_eq!(c.resolve("interactive"), Some(("interactive", false)));
     assert_eq!(c.resolve("nope"), None);
-    let bad = Classes::with_profiles(
-        [("llm".to_owned(), Profile::default())].into(),
+    let bad = Classes::with_rules(
+        [("llm".to_owned(), ClassRules::default())].into(),
         [("x".to_owned(), "ghost".to_owned())].into(),
     );
     assert!(bad.is_err());

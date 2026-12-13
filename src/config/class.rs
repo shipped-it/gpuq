@@ -1,23 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Martin Dolez
 
-//! `[profile.<name>]`: what a lease of a kind of work is allowed to do, as explicit fields.
+//! `[class.<name>]`: optional, explicit behaviour for a class.
 //!
-//! Every class in `[classes]` (and every built-in class) is a profile. A profile section may
+//! A `[class.<name>]` section may
 //! add behaviour to a class or define a new one; its name drives nothing by itself.
 
 use std::time::Duration;
 
 use serde::{Deserialize, Deserializer};
 
-use crate::arbiter::{IdleWait, ProfileVram};
+use crate::arbiter::{IdleWait, ClassVram};
 
-/// One `[profile.<name>]` table. Every field is optional.
+/// One `[class.<name>]` table. Every field is optional.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct ProfileCfg {
+pub struct ClassCfg {
     /// Lower number = more important, same scale as `[classes]` (llm = 1). Overrides the
-    /// `[classes]` entry of the same name; required for a profile that is not a class.
+    /// `[classes]` entry of the same name; required for a class not in `[classes]` or built in.
     pub priority: Option<u32>,
     /// `"idle"` (the full `[llm] idle_s`), `"gap"` (the gap after the last LLM request),
     /// or a time such as `"0s"` or `"2m"`.
@@ -26,7 +26,7 @@ pub struct ProfileCfg {
     /// Longest a lease should wait in the queue, e.g. `"20s"`.
     #[serde(deserialize_with = "opt_duration")]
     pub max_wait: Option<Duration>,
-    /// Profiles (or `"llm"` for an idle LLM) this one may push out once `max_wait` is over.
+    /// Classes (or `"llm"` for an idle LLM) this one may push out once `max_wait` is over.
     pub preempts: Vec<String>,
     /// Default for leases that do not say whether they yield.
     pub yieldable: Option<bool>,
@@ -34,19 +34,19 @@ pub struct ProfileCfg {
     pub vram: Option<String>,
     /// While held, no other lease is granted on its cards and LLM requests are refused.
     pub exclusive: bool,
-    /// Old class names that mean this profile; using one logs a deprecation line.
+    /// Old class names that mean this class; using one logs a deprecation line.
     pub aliases: Vec<String>,
     /// Free text for humans (`check-config`, `status`).
     pub description: Option<String>,
 }
 
-impl ProfileCfg {
-    pub fn vram_default(&self) -> Result<Option<ProfileVram>, String> {
+impl ClassCfg {
+    pub fn vram_default(&self) -> Result<Option<ClassVram>, String> {
         match self.vram.as_deref() {
             None => Ok(None),
-            Some(s) if s.trim().eq_ignore_ascii_case("measure") => Ok(Some(ProfileVram::Measure)),
+            Some(s) if s.trim().eq_ignore_ascii_case("measure") => Ok(Some(ClassVram::Measure)),
             Some(s) => super::parse_vram(s)
-                .map(|v| Some(ProfileVram::Declared(v)))
+                .map(|v| Some(ClassVram::Declared(v)))
                 .map_err(|e| e.to_string()),
         }
     }

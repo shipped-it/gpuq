@@ -92,19 +92,16 @@ async fn unknown_class_is_rejected() {
     assert_eq!(status, 400);
     assert_eq!(
         body["error"],
-        "unknown profile 'nope'; known: realtime, llm, interactive, background, batch"
+        "unknown class 'nope'; known: realtime, llm, interactive, background, batch"
     );
-    let (status, body) = api.post_raw(r#"{"profile": "nope", "vram_mib": 100}"#).await;
-    assert_eq!(status, 400);
-    assert!(body["error"].as_str().unwrap().starts_with("unknown profile 'nope'"));
     assert!(api.rig.status().await.leases.is_empty());
 }
 
 #[tokio::test]
-async fn profile_and_label_are_accepted_and_must_agree_with_class() {
+async fn label_is_accepted_as_the_lease_name() {
     let api = api().await;
     let ev = api
-        .lease_ok(json!({"profile": "interactive", "vram_mib": 1000, "label": "face-find bench"}))
+        .lease_ok(json!({"class": "interactive", "vram_mib": 1000, "label": "face-find bench"}))
         .await;
     api.rig.wait_for(|st, _| st.leases.len() == 1).await;
     let st = api.rig.status().await;
@@ -112,11 +109,6 @@ async fn profile_and_label_are_accepted_and_must_agree_with_class() {
     assert_eq!(st.leases[0].name, "face-find bench");
     drop(ev);
     api.rig.wait_for(|st, _| st.leases.is_empty()).await;
-    let (status, body) = api
-        .post_raw(r#"{"profile": "interactive", "class": "batch", "vram_mib": 100}"#)
-        .await;
-    assert_eq!(status, 400);
-    assert!(body["error"].as_str().unwrap().contains("disagree"), "{body}");
 }
 
 #[tokio::test]
@@ -129,7 +121,6 @@ async fn malformed_request_is_rejected() {
         r#"{"vram": "lots"}"#,
         r#"{"vram": true}"#,
         r#"{"class": 3}"#,
-        r#"{"profile": 3}"#,
         r#"{"yieldable": "yes"}"#,
         r#"{"pid": "x"}"#,
         "[1, 2]",

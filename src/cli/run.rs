@@ -22,13 +22,10 @@ const READOPT_EVERY: Duration = Duration::from_secs(2);
 
 #[derive(Args)]
 pub struct RunArgs {
-    /// Profile from gpuq's config (`gpuq check-config` lists them). Default: batch.
-    #[arg(long, value_name = "PROFILE")]
-    profile: Option<String>,
-    /// Deprecated name of --profile.
-    #[arg(long, value_name = "CLASS", conflicts_with = "profile", hide_short_help = true)]
+    /// Priority class from gpuq's config (`gpuq check-config` lists them). Default: batch.
+    #[arg(long)]
     class: Option<String>,
-    /// VRAM to reserve, e.g. 8G, 3000M or all. Default: the profile's vram, else all.
+    /// VRAM to reserve, e.g. 8G, 3000M or all. Default: the class's vram, else all.
     #[arg(long)]
     vram: Option<String>,
     /// Free text shown in `gpuq status` and the log (default: the command's basename).
@@ -59,13 +56,10 @@ pub struct RunArgs {
 
 #[derive(Args)]
 pub struct HoldArgs {
-    /// Profile from gpuq's config (`gpuq check-config` lists them). Default: batch.
-    #[arg(long, value_name = "PROFILE")]
-    profile: Option<String>,
-    /// Deprecated name of --profile.
-    #[arg(long, value_name = "CLASS", conflicts_with = "profile", hide_short_help = true)]
+    /// Priority class from gpuq's config (`gpuq check-config` lists them). Default: batch.
+    #[arg(long)]
     class: Option<String>,
-    /// VRAM to reserve, e.g. 8G, 3000M or all. Default: the profile's vram, else all.
+    /// VRAM to reserve, e.g. 8G, 3000M or all. Default: the class's vram, else all.
     #[arg(long)]
     vram: Option<String>,
     /// Free text shown in `gpuq status` and the log. Drives no behaviour.
@@ -247,10 +241,7 @@ async fn yield_of(session: &mut Option<Session>) {
     }
 }
 
-/// `--profile P` sends `profile`; the deprecated `--class C` sends `class`, so the daemon
-/// can log who still uses it. Neither: the daemon's default (batch).
 fn lease_body(
-    profile: Option<&str>,
     class: Option<&str>,
     vram: Option<&str>,
     name: &str,
@@ -271,10 +262,8 @@ fn lease_body(
     if let Some(y) = yieldable {
         body["yieldable"] = json!(y);
     }
-    match (profile, class) {
-        (Some(p), _) => body["profile"] = json!(p),
-        (None, Some(c)) => body["class"] = json!(c),
-        (None, None) => {}
+    if let Some(c) = class {
+        body["class"] = json!(c);
     }
     if let Some(card) = card {
         body["card"] = json!(card);
@@ -345,7 +334,6 @@ pub async fn run(addr: &str, a: RunArgs) -> ExitCode {
             .map_or_else(|| program.clone(), |n| n.to_string_lossy().into_owned())
     });
     let body = match lease_body(
-        a.profile.as_deref(),
         a.class.as_deref(),
         a.vram.as_deref(),
         &name,
@@ -457,7 +445,6 @@ pub async fn run(addr: &str, a: RunArgs) -> ExitCode {
 
 pub async fn hold(addr: &str, a: HoldArgs) -> ExitCode {
     let body = match lease_body(
-        a.profile.as_deref(),
         a.class.as_deref(),
         a.vram.as_deref(),
         &a.name,

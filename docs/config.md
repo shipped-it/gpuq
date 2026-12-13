@@ -324,30 +324,31 @@ override them).
 
 `llm` must exist. Unknown class names in a lease request are refused.
 
-## [profile.NAME]
+## [class.NAME]
 
-Every class is a profile. A `[profile.NAME]` table gives it explicit behaviour, or defines a
-new profile (then `priority` is required). The name itself drives nothing: a lease asks for a
-profile (`gpuq run --profile P --label "free text"`), and only these fields decide what
-happens to it. The label is shown in `status` and the log and drives no behaviour.
+Optional. Every field is optional, and a config without any `[class.*]` section behaves as
+before. A `[class.NAME]` table gives a class (from `[classes]` or built in) explicit
+behaviour, or defines a new class (then `priority` is required). Nothing depends on a class's
+name: only these fields decide what happens to its leases. `--label` (an alias of `--name`)
+is free text for `status` and the log.
 
 | Key | Default | Meaning |
 |---|---|---|
 | `priority` | the `[classes]` entry | Lower = more important, on the `[classes]` scale (`llm` = 1). |
-| `wait_for_llm_idle` | auto | LLM silence needed before a job of this profile takes the LLM's card: `"idle"` (`[llm] idle_s`), `"gap"` (the gap after the last LLM request, `gap_s` or its class's `gap_s`), `"none"`, or a time such as `"2m"`. Auto: `gap` below `llm`, `none` above it. |
+| `wait_for_llm_idle` | auto | LLM silence needed before a job of this class takes the LLM's card: `"idle"` (`[llm] idle_s`), `"gap"` (the gap after the last LLM request, `gap_s` or its class's `gap_s`), `"none"`, or a time such as `"2m"`. Auto: `gap` below `llm`, `none` above it. |
 | `max_wait` | none | Longest a lease should wait in the queue (`"20s"`, `"5m"`, `"6h"` or seconds). Past it, the waiter is logged once and pushes out what `preempts` lists. |
-| `preempts` | `[]` | Profiles whose **yieldable** leases are asked to yield once `max_wait` is over, whatever their priority, and `"llm"`: past `max_wait`, an idle LLM only keeps the card for the gap after its last request instead of `wait_for_llm_idle`. In-flight LLM requests always finish first. |
+| `preempts` | `[]` | Classes whose **yieldable** leases are asked to yield once `max_wait` is over, whatever their priority, and `"llm"`: past `max_wait`, an idle LLM only keeps the card for the gap after its last request instead of `wait_for_llm_idle`. In-flight LLM requests always finish first. |
 | `yieldable` | request decides | Default for leases that do not say (`gpuq run --yieldable` always says yes). |
 | `vram` | request decides, else `all` | Default VRAM for leases that do not declare it: a size, `"all"`, or `"measure"`. |
 | `exclusive` | `false` | The lease takes the whole card; nothing else is granted on it while held. |
-| `aliases` | `[]` | Old class names that mean this profile. Using one (or the `--class` flag) is accepted and logs a `deprecated:` line. |
+| `aliases` | `[]` | Old class names that mean this class. Using one is accepted and logs a `deprecated:` line. |
 | `description` | | Free text for `check-config`. |
 
-`[llm] idle_wait_classes` is the older way of writing `wait_for_llm_idle = "idle"`; a profile's
+`[llm] idle_wait_classes` is the older way of writing `wait_for_llm_idle = "idle"`; a class's
 own field wins.
 
 ```toml
-[profile.voice]          # a TTS server that should never wait long for the card
+[class.voice]          # a TTS server that should never wait long for the card
 priority = 2
 wait_for_llm_idle = "2m"
 max_wait = "5m"
@@ -355,7 +356,7 @@ preempts = ["llm", "batch"]
 yieldable = true
 vram = "8G"
 
-[profile.interactive]
+[class.interactive]
 wait_for_llm_idle = "gap"
 aliases = ["comfyui"]
 ```

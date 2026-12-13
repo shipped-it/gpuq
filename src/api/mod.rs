@@ -44,7 +44,7 @@ use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{interval_at, Instant, MissedTickBehavior};
 
-use crate::arbiter::{CardSel, Classes, Handle, LeaseRequest, ProfileVram, Vram};
+use crate::arbiter::{CardSel, Classes, Handle, LeaseRequest, ClassVram, Vram};
 
 /// Default gap between keepalive pings on a lease stream.
 pub const PING_INTERVAL: Duration = Duration::from_secs(15);
@@ -258,7 +258,7 @@ impl Api {
             Ok(r) => r,
             Err(e) => return bad(e),
         };
-        let lease_req = match resolve_profile(self.arbiter.classes(), raw_req) {
+        let lease_req = match resolve_class(self.arbiter.classes(), raw_req) {
             Ok(r) => r,
             Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({ "error": e })),
         };
@@ -286,17 +286,15 @@ impl Api {
     }
 }
 
-/// A lease request as sent, before its profile is resolved.
+/// A lease request as sent, before its class is resolved.
 struct RawLease {
     req: LeaseRequest,
-    /// The name came in the deprecated `class` field.
-    via_class: bool,
-    /// Not given: the profile's default applies.
+    /// Not given: the class's default applies.
     yieldable: Option<bool>,
     vram: Option<Vram>,
 }
 
-/// `profile` (or the older `class`; default batch), `label` (or `name`), `vram`/`vram_mib`,
+/// `class` (default batch), `label` (or `name`), `vram`/`vram_mib`,
 /// `yieldable`, `pid`, `resume_id` and the card fields.
 fn parse_lease_request(raw: &[u8]) -> Result<RawLease, String> {
     let v: Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
@@ -308,14 +306,7 @@ fn parse_lease_request(raw: &[u8]) -> Result<RawLease, String> {
             Some(_) => Err(format!("{k} must be a string")),
         }
     };
-    let (class, via_class) = match (text("profile")?, text("class")?) {
-        (Some(p), Some(c)) if p != c => {
-            return Err(format!("profile {p:?} and class {c:?} disagree; send only profile"))
-        }
-        (Some(p), _) => (p, false),
-        (None, Some(c)) => (c, true),
-        (None, None) => ("batch".to_owned(), false),
-    };
+    let class = text("class")?.unwrap_or_else(|| "batch".to_owned());
     let vram = match (obj.get("vram"), obj.get("vram_mib")) {
         (Some(Value::String(s)), _) => Some(crate::cli::parse_vram(s)?),
         (Some(v), _) if !v.is_null() => return Err(format!("bad vram {v}")),
@@ -361,47 +352,40 @@ fn parse_lease_request(raw: &[u8]) -> Result<RawLease, String> {
             card,
             resume_id,
         },
-        via_class,
         yieldable,
         vram,
     })
 }
 
-/// Resolve the requested profile (aliases and the old `class` field log a deprecation
-/// line) and fill in the profile's defaults. Unknown names are an error.
-fn resolve_profile(classes: &Classes, raw: RawLease) -> Result<LeaseRequest, String> {
+/// Resolve the requested class (a configured alias logs a deprecation line) and fill in
+/// the class's defaults. Unknown names are an error.
+fn resolve_class(classes: &Classes, raw: RawLease) -> Result<LeaseRequest, String> {
     let RawLease {
         mut req,
-        via_class,
         yieldable,
         vram,
     } = raw;
     let asked = req.class.clone();
-    let Some((profile, alias)) = classes.resolve(&asked) else {
+    let Some((class, alias)) = classes.resolve(&asked) else {
         return Err(format!(
-            "unknown profile '{asked}'; known: {}",
+            "unknown class '{asked}'; known: {}",
             classes.known_list()
         ));
     };
-    let profile = profile.to_owned();
+    let class = class.to_owned();
     let label = if req.name.is_empty() { "-" } else { &req.name };
     if alias {
         tracing::warn!(
-            "deprecated: class '{asked}' is an old name for profile '{profile}' (lease {label}); \
-             use --profile {profile} --label <text>"
-        );
-    } else if via_class {
-        tracing::info!(
-            "deprecated: --class {asked} (lease {label}); use --profile {asked}"
+            "deprecated: class '{asked}' is an alias of '{class}' (lease {label}); use --class {class}"
         );
     }
-    let p = classes.profile(&profile).cloned().unwrap_or_default();
+    let p = classes.rules(&class).cloned().unwrap_or_default();
     if yieldable.is_none() {
         req.yieldable = p.yieldable.unwrap_or(false);
     }
     if vram.is_none() {
         req.vram = match p.vram {
-            Some(ProfileVram::Declared(v)) => v,
+            Some(ClassVram::Declared(v)) => v,
             _ => Vram::WholeCard,
         };
     }
@@ -409,7 +393,7 @@ fn resolve_profile(classes: &Classes, raw: RawLease) -> Result<LeaseRequest, Str
         req.yieldable = false;
         req.vram = Vram::WholeCard;
     }
-    req.class = profile;
+    req.class = class;
     Ok(req)
 }
 
