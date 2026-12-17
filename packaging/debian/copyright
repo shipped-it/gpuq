@@ -1,6 +1,6 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: gpuq
-Upstream-Contact: Martin Dolez <martin@dolez.fr>
+Upstream-Contact: spunwave <contact@spunwave.com>
 Source: https://github.com/spunwave/gpuq
 
 Files: *

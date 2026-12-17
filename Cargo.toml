@@ -7,7 +7,7 @@ description = "GPU scheduler for Linux: priority classes, leases and VRAM accoun
 license = "GPL-3.0-or-later"
 repository = "https://github.com/spunwave/gpuq"
 readme = "README.md"
-authors = ["Martin Dolez"]
+authors = ["spunwave"]
 homepage = "https://github.com/spunwave/gpuq"
 keywords = ["gpu", "scheduler", "vram", "queue", "llm"]
 categories = ["command-line-utilities"]
@@ -61,7 +61,7 @@ codegen-units = 1
 strip = true
 
 [package.metadata.deb]
-maintainer = "Martin Dolez <martin@dolez.fr>"
+maintainer = "spunwave <contact@spunwave.com>"
 copyright = "2026 spunwave"
 section = "utils"
 priority = "optional"

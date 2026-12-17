@@ -11,19 +11,20 @@ nix-build -E 'with import <nixpkgs> { }; callPackage ./package.nix { }'
 ## nixpkgs pull request
 
 1. Add a maintainer entry to `maintainers/maintainer-list.nix`, in alphabetical order, in a
-   separate commit (`maintainers: add elektricM`):
+   separate commit (`maintainers: add shipped-it`). nixpkgs maintainers are GitHub user
+   accounts, not organizations, so spunwave maintains the package through `shipped-it`:
 
    ```nix
-   elektricM = {
-     name = "Martin Dolez";
-     email = "martin@dolez.fr";
-     github = "elektricM";
-     githubId = <numeric id from https://api.github.com/users/elektricM>;
+   shipped-it = {
+     name = "spunwave";
+     email = "contact@spunwave.com";
+     github = "shipped-it";
+     githubId = 251885437;
    };
    ```
 
 2. Copy `package.nix` to `pkgs/by-name/gp/gpuq/package.nix`, set
-   `maintainers = with lib.maintainers; [ elektricM ];`, drop the two SPDX and copyright
+   `maintainers = with lib.maintainers; [ shipped-it ];`, drop the two SPDX and copyright
    comment lines (nixpkgs files are covered by its MIT license), and commit it as
    `gpuq: init at 0.4.1`.
 

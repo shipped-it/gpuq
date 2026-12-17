@@ -1,7 +1,7 @@
 Source: gpuq
 Section: utils
 Priority: optional
-Maintainer: Martin Dolez <martin@dolez.fr>
+Maintainer: spunwave <contact@spunwave.com>
 Build-Depends: debhelper-compat (= 13),
                cargo-1.85,
                rustc-1.85
