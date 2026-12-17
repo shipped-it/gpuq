@@ -44,10 +44,10 @@ use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{interval_at, Instant, MissedTickBehavior};
 
-use crate::arbiter::{ArbiterError, CardSel, Classes, Handle, LeaseRequest, ClassVram, Vram};
+use crate::arbiter::{ArbiterError, CardSel, ClassVram, Classes, Handle, LeaseRequest, Vram};
 
 mod holds;
-pub use holds::{process_exit, Holds, HoldInfo};
+pub use holds::{process_exit, HoldInfo, Holds};
 
 /// Default gap between keepalive pings on a lease stream.
 pub const PING_INTERVAL: Duration = Duration::from_secs(15);
@@ -205,7 +205,10 @@ impl Api {
                     Ok(msg) => json_resp(StatusCode::OK, json!({"ok": true, "message": msg})),
                     Err(e) => json_resp(StatusCode::CONFLICT, json!({"ok": false, "error": e})),
                 },
-                None => json_resp(StatusCode::NOT_FOUND, json!({"error": "reload is not available"})),
+                None => json_resp(
+                    StatusCode::NOT_FOUND,
+                    json!({"error": "reload is not available"}),
+                ),
             },
             (&Method::GET, "/desktop") => match &self.desktop {
                 Some(d) => json_resp(
@@ -217,10 +220,12 @@ impl Api {
             (&Method::POST, "/desktop/release" | "/desktop/restore") => {
                 self.desktop_change(req).await
             }
-            (_, "/status" | "/healthz" | "/lease" | "/desktop" | "/release" | "/reload") => json_resp(
-                StatusCode::METHOD_NOT_ALLOWED,
-                json!({"error": "method not allowed"}),
-            ),
+            (_, "/status" | "/healthz" | "/lease" | "/desktop" | "/release" | "/reload") => {
+                json_resp(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    json!({"error": "method not allowed"}),
+                )
+            }
             _ => json_resp(StatusCode::NOT_FOUND, json!({"error": "not found"})),
         }
     }
@@ -311,7 +316,12 @@ impl Api {
                 .iter()
                 .filter_map(|l| Some((l.pid?, format!("{} {}/{}", l.id, l.class, l.name))))
                 .collect(),
-            Err(e) => return json_resp(StatusCode::SERVICE_UNAVAILABLE, json!({"error": e.to_string()})),
+            Err(e) => {
+                return json_resp(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error": e.to_string()}),
+                )
+            }
         };
         let mut found = scan().await;
         if let Some(cards) = found.as_object_mut() {
@@ -333,7 +343,11 @@ impl Api {
             Err(e) => return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
         };
         let body = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
-        if let Some(owner) = body.get("owner").and_then(Value::as_str).filter(|o| !o.is_empty()) {
+        if let Some(owner) = body
+            .get("owner")
+            .and_then(Value::as_str)
+            .filter(|o| !o.is_empty())
+        {
             return self.release_owner(owner).await;
         }
         let who = body.get("id").and_then(Value::as_str).map(str::to_owned);
@@ -346,7 +360,10 @@ impl Api {
         match self.arbiter.release(&who).await {
             Ok(Ok(msg)) => json_resp(StatusCode::OK, json!({"ok": true, "message": msg})),
             Ok(Err(e)) => json_resp(StatusCode::NOT_FOUND, json!({"ok": false, "error": e})),
-            Err(e) => json_resp(StatusCode::SERVICE_UNAVAILABLE, json!({"error": e.to_string()})),
+            Err(e) => json_resp(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": e.to_string()}),
+            ),
         }
     }
 
@@ -354,7 +371,11 @@ impl Api {
     async fn release_owner(&self, owner: &str) -> Response<RespBody> {
         if let Some(h) = self.holds.get(owner) {
             self.holds.stop(owner).await;
-            let msg = format!("released {owner} ({} hold, asked for {}s ago)", h.class, unix_now().saturating_sub(h.since));
+            let msg = format!(
+                "released {owner} ({} hold, asked for {}s ago)",
+                h.class,
+                unix_now().saturating_sub(h.since)
+            );
             return json_resp(StatusCode::OK, json!({"ok": true, "message": msg}));
         }
         match self.arbiter.release(owner).await {
@@ -363,7 +384,10 @@ impl Api {
                 StatusCode::OK,
                 json!({"ok": true, "message": format!("{owner} holds nothing")}),
             ),
-            Err(e) => json_resp(StatusCode::SERVICE_UNAVAILABLE, json!({"error": e.to_string()})),
+            Err(e) => json_resp(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": e.to_string()}),
+            ),
         }
     }
 
@@ -382,7 +406,10 @@ impl Api {
         let mut raw_req = match parse_lease_request(&raw) {
             Ok(r) => r,
             Err(e) => {
-                return json_resp(StatusCode::BAD_REQUEST, json!({"error": format!("bad hold request: {e}")}))
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": format!("bad hold request: {e}")}),
+                )
             }
         };
         raw_req.yieldable = Some(false);
@@ -400,7 +427,10 @@ impl Api {
             Some(h) if h.class == lease_req.class && h.pid == pid => false,
             _ => {
                 if let Err(e) = self.arbiter.check_denied(&lease_req.class).await {
-                    return json_resp(StatusCode::CONFLICT, json!({"error": e.to_string(), "denied": true}));
+                    return json_resp(
+                        StatusCode::CONFLICT,
+                        json!({"error": e.to_string(), "denied": true}),
+                    );
                 }
                 match self.holds.start(self.arbiter.clone(), lease_req, pid) {
                     Ok(f) => f,
@@ -413,10 +443,16 @@ impl Api {
         loop {
             match self.holds.get(&owner) {
                 Some(h) if h.lease.is_some() => {
-                    return json_resp(StatusCode::OK, json!({"ok": true, "state": "granted", "new": fresh, "hold": h}))
+                    return json_resp(
+                        StatusCode::OK,
+                        json!({"ok": true, "state": "granted", "new": fresh, "hold": h}),
+                    )
                 }
                 None => {
-                    return json_resp(StatusCode::CONFLICT, json!({"error": format!("hold {owner} ended at once (refused, or its process is gone)")}))
+                    return json_resp(
+                        StatusCode::CONFLICT,
+                        json!({"error": format!("hold {owner} ended at once (refused, or its process is gone)")}),
+                    )
                 }
                 Some(_) if Instant::now() >= deadline => break,
                 Some(_) => tokio::time::sleep(Duration::from_millis(50)).await,
@@ -427,7 +463,12 @@ impl Api {
             .status()
             .await
             .ok()
-            .and_then(|st| st.queue.into_iter().find(|q| q.name == owner).map(|q| q.why))
+            .and_then(|st| {
+                st.queue
+                    .into_iter()
+                    .find(|q| q.name == owner)
+                    .map(|q| q.why)
+            })
             .unwrap_or_default();
         json_resp(
             StatusCode::OK,
@@ -460,9 +501,17 @@ impl Api {
         if lease_req.resume_id.is_none() {
             match self.arbiter.check_denied(&lease_req.class).await {
                 Err(e @ ArbiterError::Denied(_)) => {
-                    return json_resp(StatusCode::CONFLICT, json!({"error": e.to_string(), "denied": true}))
+                    return json_resp(
+                        StatusCode::CONFLICT,
+                        json!({"error": e.to_string(), "denied": true}),
+                    )
                 }
-                Err(e) => return json_resp(StatusCode::SERVICE_UNAVAILABLE, json!({"error": e.to_string()})),
+                Err(e) => {
+                    return json_resp(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        json!({"error": e.to_string()}),
+                    )
+                }
                 Ok(()) => {}
             }
         }
@@ -658,7 +707,13 @@ fn lease_of(pid: u32, leases: &[(u32, String)]) -> Option<String> {
         }
         let stat = std::fs::read_to_string(format!("/proc/{p}/stat")).ok()?;
         // pid (comm) state ppid ...: comm may hold spaces, so split after the last ')'.
-        p = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()?;
+        p = stat
+            .rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()?;
     }
     None
 }

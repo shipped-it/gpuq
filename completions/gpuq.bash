@@ -31,6 +31,15 @@ _gpuq() {
             gpuq,hold)
                 cmd="gpuq__hold"
                 ;;
+            gpuq,procs)
+                cmd="gpuq__procs"
+                ;;
+            gpuq,release)
+                cmd="gpuq__release"
+                ;;
+            gpuq,reload)
+                cmd="gpuq__reload"
+                ;;
             gpuq,run)
                 cmd="gpuq__run"
                 ;;
@@ -39,6 +48,9 @@ _gpuq() {
                 ;;
             gpuq,status)
                 cmd="gpuq__status"
+                ;;
+            gpuq,why)
+                cmd="gpuq__why"
                 ;;
             gpuq__desktop,help)
                 cmd="gpuq__desktop__help"
@@ -79,6 +91,15 @@ _gpuq() {
             gpuq__help,hold)
                 cmd="gpuq__help__hold"
                 ;;
+            gpuq__help,procs)
+                cmd="gpuq__help__procs"
+                ;;
+            gpuq__help,release)
+                cmd="gpuq__help__release"
+                ;;
+            gpuq__help,reload)
+                cmd="gpuq__help__reload"
+                ;;
             gpuq__help,run)
                 cmd="gpuq__help__run"
                 ;;
@@ -87,6 +108,9 @@ _gpuq() {
                 ;;
             gpuq__help,status)
                 cmd="gpuq__help__status"
+                ;;
+            gpuq__help,why)
+                cmd="gpuq__help__why"
                 ;;
             gpuq__help__desktop,release)
                 cmd="gpuq__help__desktop__release"
@@ -104,7 +128,7 @@ _gpuq() {
 
     case "${cmd}" in
         gpuq)
-            opts="-h -V --api --help --version daemon check-config status run hold desktop scan-drm help"
+            opts="-h -V --api --help --version daemon check-config status run hold release procs why reload desktop scan-drm help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -320,7 +344,7 @@ _gpuq() {
             return 0
             ;;
         gpuq__help)
-            opts="daemon check-config status run hold desktop scan-drm help"
+            opts="daemon check-config status run hold release procs why reload desktop scan-drm help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -445,6 +469,48 @@ _gpuq() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        gpuq__help__procs)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        gpuq__help__release)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        gpuq__help__reload)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         gpuq__help__run)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
@@ -487,8 +553,22 @@ _gpuq() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        gpuq__help__why)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         gpuq__hold)
-            opts="-h --class --vram --name --card --cards --api --help"
+            opts="-h --class --vram --label --owner --name --until-release --card --cards --api --help [CMD]..."
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -503,6 +583,14 @@ _gpuq() {
                     return 0
                     ;;
                 --name)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --label)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --owner)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -525,8 +613,66 @@ _gpuq() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        gpuq__procs)
+            opts="-h --json --api --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --api)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        gpuq__release)
+            opts="-h --owner --api --help [LEASE]"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --owner)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --api)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        gpuq__reload)
+            opts="-h --api --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --api)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         gpuq__run)
-            opts="-h --class --vram --name --yieldable --yield-signal --card --cards --fallback --api --help [CMD]..."
+            opts="-h --class --vram --label --name --yieldable --yield-signal --card --cards --fallback --api --help [CMD]..."
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -541,6 +687,10 @@ _gpuq() {
                     return 0
                     ;;
                 --name)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --label)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -595,6 +745,24 @@ _gpuq() {
             ;;
         gpuq__status)
             opts="-h --json --api --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --api)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        gpuq__why)
+            opts="-h --api --help <WHO>"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

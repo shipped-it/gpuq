@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH gpuq-run 1  "gpuq 0.4.1" 
+.TH gpuq-run 1  "gpuq 0.4.1 (af23e597c1-dirty)" 
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH NAME
@@ -20,14 +20,14 @@ Run a command under a GPU lease
 \fB\-\-api\fR \fI<HOST:PORT>\fR
 Address of the gpuq control API (default: $GPUQ_API, else 127.0.0.1:9390)
 .TP
-\fB\-\-class\fR \fI<CLASS>\fR [default: batch]
-Priority class from gpuq\*(Aqs [classes] table
+\fB\-\-class\fR \fI<CLASS>\fR
+Priority class from gpuq\*(Aqs config (`gpuq check\-config` lists them). Default: batch
 .TP
-\fB\-\-vram\fR \fI<VRAM>\fR [default: all]
-VRAM to reserve, e.g. 8G, 3000M or all
+\fB\-\-vram\fR \fI<VRAM>\fR
+VRAM to reserve, e.g. 8G, 3000M or all. Default: the class\*(Aqs vram, else all
 .TP
 \fB\-\-name\fR \fI<NAME>\fR
-Lease name shown in `gpuq status` (default: the command\*(Aqs basename)
+Free text shown in `gpuq status` and the log (default: the command\*(Aqs basename). Drives no behaviour
 .TP
 \fB\-\-yieldable\fR
 Signal the job when something more important needs the card

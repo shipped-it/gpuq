@@ -7,6 +7,35 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `[class.NAME]`: optional scheduling rules per class (`priority`, `wait_for_llm_idle`,
+  `max_wait`, `preempts`, `yieldable`, `vram`, `exclusive`, `aliases`). A config with only
+  class names behaves as before.
+- `max_wait` and `preempts`: past its `max_wait`, a waiter that preempts `"llm"` only waits
+  the gap after the last LLM request, and yieldable leases of the classes it preempts are
+  asked to yield whatever their priority.
+- Exclusive classes and `evict`, `unload_llm`, `deny`/`deny_hint`, `on_hold`/`on_release`.
+- `gpuq hold -- CMD` holds a lease exactly as long as CMD lives; `gpuq hold --until-release
+  [--owner NAME]` and `gpuq release --owner NAME` toggle a hold the daemon keeps across
+  restarts (`[api] holds_file`).
+- `gpuq release ID|NAME` (`POST /release`) ends a lease or drops a queued job.
+- `gpuq reload` and SIGHUP re-read the config and apply classes, class rules and scheduling
+  settings; other changed sections are named as needing a restart.
+- `gpuq why ID|NAME|CLASS` explains a lease or a queued job.
+- `gpuq procs` (`GET /procs`) lists the processes with VRAM on each card and the lease each
+  belongs to; `[api] procs_elevate` lets it see other users' processes.
+- `GET /status` carries `schema` and `version`; queue entries show `max_wait_s` and
+  `overdue`; per-class wait statistics with `[api] wait_stats = true`.
+- `gpuq --version` and the daemon's start line include the git commit.
+
+### Changed
+
+- The idle wait before a job takes the LLM's card comes from the class's
+  `wait_for_llm_idle`; `idle_wait_classes` is kept as shorthand for `"idle"`.
+- A revoked lease also reads as a yield request, so services managed by gpuq stop when
+  evicted or released.
+
 ## [0.4.1] - 2026-11-10
 
 ### Added

@@ -69,7 +69,12 @@ impl Holds {
 
     /// Start a hold. An owner that already holds the same class gets its hold back (`Ok(false)`);
     /// another class under the same owner is an error.
-    pub fn start(&self, arbiter: Handle, req: LeaseRequest, pid: Option<u32>) -> Result<bool, String> {
+    pub fn start(
+        &self,
+        arbiter: Handle,
+        req: LeaseRequest,
+        pid: Option<u32>,
+    ) -> Result<bool, String> {
         let owner = req.name.clone();
         let (stop, stop_rx) = watch::channel(false);
         {
@@ -105,7 +110,13 @@ impl Holds {
         Ok(true)
     }
 
-    async fn run(self, arbiter: Handle, req: LeaseRequest, pid: Option<u32>, mut stop: watch::Receiver<bool>) {
+    async fn run(
+        self,
+        arbiter: Handle,
+        req: LeaseRequest,
+        pid: Option<u32>,
+        mut stop: watch::Receiver<bool>,
+    ) {
         let owner = req.name.clone();
         let gone = async move {
             match pid {
@@ -194,7 +205,9 @@ impl Holds {
     /// process is gone (or whose pid now names another process) is dropped.
     pub fn restore(&self, arbiter: &Handle) {
         let Some(path) = &self.file else { return };
-        let Ok(text) = std::fs::read(path.as_ref()) else { return };
+        let Ok(text) = std::fs::read(path.as_ref()) else {
+            return;
+        };
         let list: Vec<HoldInfo> = match serde_json::from_slice(&text) {
             Ok(l) => l,
             Err(e) => {
@@ -257,7 +270,12 @@ fn unix_now() -> u64 {
 pub fn proc_start(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // pid (comm) state ppid ...: comm may hold spaces, so count after the last ')'.
-    stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
 }
 
 fn proc_cmd(pid: u32) -> Option<String> {
@@ -276,8 +294,8 @@ fn proc_cmd(pid: u32) -> Option<String> {
 pub async fn process_exit(pid: u32) {
     #[cfg(target_os = "linux")]
     {
-        use std::os::fd::{FromRawFd, OwnedFd};
         use nix::libc;
+        use std::os::fd::{FromRawFd, OwnedFd};
         // SAFETY: pidfd_open takes a pid and flags and returns a new fd or -1.
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
         if fd < 0 {
@@ -289,7 +307,10 @@ pub async fn process_exit(pid: u32) {
             let owned = unsafe { OwnedFd::from_raw_fd(fd as i32) };
             // SAFETY: `owned` is an open pidfd that the AsyncFd owns until it is dropped.
             let afd = unsafe {
-                tokio::io::unix::AsyncFd::register_with_interest(owned, tokio::io::Interest::READABLE)
+                tokio::io::unix::AsyncFd::register_with_interest(
+                    owned,
+                    tokio::io::Interest::READABLE,
+                )
             };
             if let Ok(afd) = afd {
                 let _ = afd.readable().await;

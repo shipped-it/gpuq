@@ -807,7 +807,10 @@ pub fn spawn_cards(
 
 impl Handle {
     pub fn classes(&self) -> Arc<Classes> {
-        self.classes.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.classes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Card names in config order; the first is the primary card.
@@ -950,7 +953,8 @@ impl Handle {
     pub fn reload(&self, mut settings: Settings) -> Result<(), ArbiterError> {
         let names = settings.tuning.idle_wait_classes.clone();
         settings.classes.apply_idle_wait_classes(&names);
-        *self.classes.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(settings.classes.clone());
+        *self.classes.write().unwrap_or_else(|e| e.into_inner()) =
+            Arc::new(settings.classes.clone());
         self.send(Msg::Reload(Box::new((settings.classes, settings.tuning))))
     }
 

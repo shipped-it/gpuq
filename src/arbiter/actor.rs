@@ -39,8 +39,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{sleep, sleep_until, timeout, Instant};
 
 use super::{
-    merge_env, CardSel, CardStatus, Classes, IdleWait, Granted, HistoryEntry, LeaseRequest, LeaseStatus,
-    ModelHold, Msg, OffloadHook, QueueStatus, Settings, Status, Tuning, Vram, WaiterKind,
+    merge_env, CardSel, CardStatus, Classes, Granted, HistoryEntry, IdleWait, LeaseRequest,
+    LeaseStatus, ModelHold, Msg, OffloadHook, QueueStatus, Settings, Status, Tuning, Vram,
+    WaiterKind,
 };
 use crate::backend::{Backend, BackendError, Placement};
 use crate::probe::{VramProbe, VramReading};
@@ -1385,7 +1386,10 @@ impl Actor {
             Some(i) => Some(i),
             None if by_name.len() == 1 => Some(by_name[0]),
             None if by_name.len() > 1 => {
-                return Err(format!("{} leases are named {who:?}; give the lease id", by_name.len()))
+                return Err(format!(
+                    "{} leases are named {who:?}; give the lease id",
+                    by_name.len()
+                ))
             }
             None => None,
         };
@@ -1394,7 +1398,10 @@ impl Actor {
             if let Some(tx) = &lease.revoke_tx {
                 tx.send_replace(true);
             }
-            let msg = format!("released {} {}/{} (gpuq release)", lease.id, lease.class, lease.name);
+            let msg = format!(
+                "released {} {}/{} (gpuq release)",
+                lease.id, lease.class, lease.name
+            );
             self.event(msg.clone());
             self.after_release(lease);
             return Ok(msg);
@@ -1438,7 +1445,9 @@ impl Actor {
             })?;
         let when = since.map_or_else(|| "(queued)".to_owned(), held_since);
         let hint = hint.map_or_else(String::new, |h| format!("; {h}"));
-        Some(format!("{class} is refused while {holder}/{name} holds the GPU {when}{hint}"))
+        Some(format!(
+            "{class} is refused while {holder}/{name} holds the GPU {when}{hint}"
+        ))
     }
 
     /// End the running leases whose class the newcomer's class evicts.
@@ -1453,7 +1462,11 @@ impl Actor {
             .map(|l| l.id.clone())
             .collect();
         for id in doomed {
-            let i = self.leases.iter().position(|l| l.id == id).expect("just listed");
+            let i = self
+                .leases
+                .iter()
+                .position(|l| l.id == id)
+                .expect("just listed");
             let lease = self.leases.remove(i);
             if let Some(tx) = &lease.revoke_tx {
                 tx.send_replace(true);
@@ -2257,7 +2270,12 @@ impl Actor {
     fn why_not_fit(&self, card: usize, vram: Vram, reading: VramReading) -> String {
         let c = &self.cards[card];
         if let Some(l) = self.held(card).find(|l| l.vram == Vram::WholeCard) {
-            return format!("{}/{} holds the card exclusively {}", l.class, l.name, held_since(l.since));
+            return format!(
+                "{}/{} holds the card exclusively {}",
+                l.class,
+                l.name,
+                held_since(l.since)
+            );
         }
         match vram {
             Vram::WholeCard if self.busy(card) => {

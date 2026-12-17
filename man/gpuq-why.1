@@ -1,0 +1,29 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH gpuq-why 1  "gpuq 0.4.1 (af23e597c1-dirty)" 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+gpuq\-why \- Explain a lease or queued job: what it holds or waits for, and why
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH SYNOPSIS
+\fBgpuq why\fR [\fB\-\-api\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIWHO\fR> 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Explain a lease or queued job: what it holds or waits for, and why
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-api\fR \fI<HOST:PORT>\fR
+Address of the gpuq control API (default: $GPUQ_API, else 127.0.0.1:9390)
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIWHO\fR>
+Lease id, name or class
+.SH SEE ALSO
+\fBgpuq\fR(1)

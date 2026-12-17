@@ -837,7 +837,7 @@ fn service_examples_are_valid() {
 
 #[test]
 fn class_rules_parse_with_explicit_fields() {
-    use gpuq::arbiter::{IdleWait, ClassVram};
+    use gpuq::arbiter::{ClassVram, IdleWait};
     let cfg = parse(
         r#"
 [classes]
@@ -874,7 +874,10 @@ vram = "measure"
     assert_eq!(voice.yieldable, Some(true));
     assert_eq!(voice.vram, Some(ClassVram::Declared(Vram::Mib(8192))));
     assert_eq!(c.rules("sweep").unwrap().vram, Some(ClassVram::Measure));
-    assert_eq!(c.rules("batch").unwrap().max_wait, Some(Duration::from_secs(6 * 3600)));
+    assert_eq!(
+        c.rules("batch").unwrap().max_wait,
+        Some(Duration::from_secs(6 * 3600))
+    );
     assert_eq!(c.idle_wait("interactive"), IdleWait::Gap);
     assert_eq!(c.resolve("comfyui"), Some(("interactive", true)));
     assert_eq!(c.job_prio("recorder"), 0);
@@ -889,12 +892,16 @@ fn bad_class_rules_are_rejected() {
     assert!(err_text("[class.x]\npriority = 2\npreempts = [\"ghost\"]\n").contains("ghost"));
     assert!(err_text("[class.x]\npriority = 2\nvram = \"lots\"\n").contains("vram"));
     assert!(err_text("[class.x]\npriority = 2\nmax_wait = \"20x\"\n").contains("20x"));
-    assert!(err_text("[class.x]\npriority = 2\nwait_for_llm_idle = \"soon\"\n")
-        .contains("wait_for_llm_idle"));
+    assert!(
+        err_text("[class.x]\npriority = 2\nwait_for_llm_idle = \"soon\"\n")
+            .contains("wait_for_llm_idle")
+    );
     assert!(err_text("[class.x]\npriority = 2\nbogus = 1\n").contains("bogus"));
     // an alias may not shadow a real class
-    assert!(err_text("[classes]\ncomfyui = 2\n[class.interactive]\naliases = [\"comfyui\"]\n")
-        .contains("comfyui"));
+    assert!(
+        err_text("[classes]\ncomfyui = 2\n[class.interactive]\naliases = [\"comfyui\"]\n")
+            .contains("comfyui")
+    );
     // services and model mappings must name a class
     assert!(err_text("[llm.model_classes]\n\"m\" = \"ghost\"\n").contains("ghost"));
     // a name only in [class.*] is a valid reference

@@ -1,0 +1,32 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH gpuq-release 1  "gpuq 0.4.1 (af23e597c1-dirty)" 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+gpuq\-release \- End someone\*(Aqs lease (by lease id, or by name when only one lease has it), or drop a queued job by name. Its `gpuq run` asks the job to stop
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH SYNOPSIS
+\fBgpuq release\fR [\fB\-\-api\fR] [\fB\-\-owner\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fILEASE\fR] 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+End someone\*(Aqs lease (by lease id, or by name when only one lease has it), or drop a queued job by name. Its `gpuq run` asks the job to stop
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-api\fR \fI<HOST:PORT>\fR
+Address of the gpuq control API (default: $GPUQ_API, else 127.0.0.1:9390)
+.TP
+\fB\-\-owner\fR \fI<NAME>\fR
+End whatever NAME holds (a `gpuq hold \-\-owner NAME`, or the lease named NAME). Nothing held is not an error
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+[\fILEASE\fR]
+Lease id (from `gpuq status`) or name
+.SH SEE ALSO
+\fBgpuq\fR(1)

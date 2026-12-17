@@ -1,0 +1,26 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH gpuq-reload 1  "gpuq 0.4.1 (af23e597c1-dirty)" 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+gpuq\-reload \- Re\-read the config and apply classes and scheduling settings without a restart (the same as SIGHUP). Says which changes need a restart
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH SYNOPSIS
+\fBgpuq reload\fR [\fB\-\-api\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Re\-read the config and apply classes and scheduling settings without a restart (the same as SIGHUP). Says which changes need a restart
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-api\fR \fI<HOST:PORT>\fR
+Address of the gpuq control API (default: $GPUQ_API, else 127.0.0.1:9390)
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH SEE ALSO
+\fBgpuq\fR(1)

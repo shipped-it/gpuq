@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Deserializer};
 
-use crate::arbiter::{IdleWait, ClassVram};
+use crate::arbiter::{ClassVram, IdleWait};
 
 /// One `[class.<name>]` table. Every field is optional.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -86,7 +86,9 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
         if n == 0 {
             return Err(format!("bad duration {s:?}"));
         }
-        let v: f64 = rest[..n].parse().map_err(|_| format!("bad duration {s:?}"))?;
+        let v: f64 = rest[..n]
+            .parse()
+            .map_err(|_| format!("bad duration {s:?}"))?;
         rest = &rest[n..];
         let u = rest
             .find(|c: char| c.is_ascii_digit() || c == '.')
@@ -134,7 +136,9 @@ fn idle_wait<'de, D: Deserializer<'de>>(d: D) -> Result<Option<IdleWait>, D::Err
             "none" | "no" => Ok(Some(IdleWait::For(Duration::ZERO))),
             other => parse_duration(other)
                 .map(|d| Some(IdleWait::For(d)))
-                .map_err(|e| D::Error::custom(format!("wait_for_llm_idle: {e} (or idle, gap, none)"))),
+                .map_err(|e| {
+                    D::Error::custom(format!("wait_for_llm_idle: {e} (or idle, gap, none)"))
+                }),
         },
     }
 }

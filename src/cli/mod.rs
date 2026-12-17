@@ -178,7 +178,10 @@ fn block_on(fut: impl std::future::Future<Output = ExitCode>) -> ExitCode {
 async fn simple(addr: &str, path: &str, body: serde_json::Value) -> ExitCode {
     match client::post_json(addr, path, &body).await {
         Ok((_, v)) if v.get("ok").and_then(serde_json::Value::as_bool) == Some(true) => {
-            println!("{}", v.get("message").and_then(|m| m.as_str()).unwrap_or("ok"));
+            println!(
+                "{}",
+                v.get("message").and_then(|m| m.as_str()).unwrap_or("ok")
+            );
             ExitCode::SUCCESS
         }
         Ok((_, v)) => {

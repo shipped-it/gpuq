@@ -44,7 +44,9 @@ pub async fn why(addr: &str, who: &str) -> ExitCode {
     };
     let text = explain(&st, who);
     if text.is_empty() {
-        say(&format!("no lease or queued job matches {who:?} (see `gpuq status`)"));
+        say(&format!(
+            "no lease or queued job matches {who:?} (see `gpuq status`)"
+        ));
         return ExitCode::FAILURE;
     }
     print!("{text}");
@@ -127,7 +129,10 @@ fn hold_text(h: &Value) -> String {
 fn explain(st: &Value, who: &str) -> String {
     let hit = |v: &Value| s(v, "id") == who || s(v, "name") == who || s(v, "class") == who;
     let mut out = String::new();
-    for h in arr(st, "holds").iter().filter(|h| s(h, "owner") == who || s(h, "class") == who) {
+    for h in arr(st, "holds")
+        .iter()
+        .filter(|h| s(h, "owner") == who || s(h, "class") == who)
+    {
         out.push_str(&format!("hold {}\n", hold_text(h)));
     }
     for l in arr(st, "leases").iter().filter(|l| hit(l)) {
@@ -161,7 +166,16 @@ fn explain(st: &Value, who: &str) -> String {
         let max = w
             .get("max_wait_s")
             .and_then(Value::as_u64)
-            .map_or(String::new(), |m| format!(" (max_wait {m}s{})", if w.get("overdue").and_then(Value::as_bool) == Some(true) { ", passed" } else { "" }));
+            .map_or(String::new(), |m| {
+                format!(
+                    " (max_wait {m}s{})",
+                    if w.get("overdue").and_then(Value::as_bool) == Some(true) {
+                        ", passed"
+                    } else {
+                        ""
+                    }
+                )
+            });
         out.push_str(&format!(
             "queued {} {}/{} for {}{max}: {}\n",
             s(w, "kind"),

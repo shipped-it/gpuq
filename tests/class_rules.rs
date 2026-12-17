@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use common::*;
-use gpuq::arbiter::{Classes, IdleWait, ClassRules, Vram};
+use gpuq::arbiter::{ClassRules, Classes, IdleWait, Vram};
 use tokio::time::Instant;
 
 fn with_rules(extra: &[(&str, ClassRules)]) -> Classes {
@@ -87,7 +87,10 @@ async fn idle_wait_classes_still_work_as_shorthand() {
     // Default tuning lists background and batch: their classes wait the idle time.
     let rig = Rig::start(|s| s.tuning.idle = secs(3.0)).await;
     assert_eq!(rig.handle.classes().idle_wait("batch"), IdleWait::Idle);
-    assert_eq!(rig.handle.classes().idle_wait("interactive"), IdleWait::Auto);
+    assert_eq!(
+        rig.handle.classes().idle_wait("interactive"),
+        IdleWait::Auto
+    );
     rig.chat("big").await;
     let t = Instant::now();
     let lease = rig.lease("batch", 6000, true, "job").await;
@@ -120,9 +123,23 @@ async fn max_wait_preempts_an_idle_llm() {
     rig.chat("big").await;
     let t = Instant::now();
     let lease = rig.lease("voice", 7000, true, "gpu-tts").await;
-    assert!(t.elapsed() >= secs(1.0) && t.elapsed() < secs(3.0), "{:?}", t.elapsed());
-    let hist: Vec<String> = rig.status().await.history.into_iter().map(|h| h.msg).collect();
-    assert!(hist.iter().any(|m| m.contains("voice/gpu-tts waited past max_wait")), "{hist:?}");
+    assert!(
+        t.elapsed() >= secs(1.0) && t.elapsed() < secs(3.0),
+        "{:?}",
+        t.elapsed()
+    );
+    let hist: Vec<String> = rig
+        .status()
+        .await
+        .history
+        .into_iter()
+        .map(|h| h.msg)
+        .collect();
+    assert!(
+        hist.iter()
+            .any(|m| m.contains("voice/gpu-tts waited past max_wait")),
+        "{hist:?}"
+    );
     drop(lease);
 }
 
@@ -138,7 +155,11 @@ async fn max_wait_without_llm_in_preempts_keeps_waiting() {
     tokio::time::sleep(secs(10.0)).await;
     assert!(!acq.is_finished());
     let st = rig.status().await;
-    assert!(st.queue[0].why.contains("max_wait exceeded") || st.queue[0].why.contains("100s idle"), "{}", st.queue[0].why);
+    assert!(
+        st.queue[0].why.contains("max_wait exceeded") || st.queue[0].why.contains("100s idle"),
+        "{}",
+        st.queue[0].why
+    );
     acq.abort();
 }
 
@@ -190,7 +211,10 @@ async fn reload_applies_new_classes_and_rules() {
     s.tuning.idle = secs(100.0);
     s.classes = with_rules(&[voice(1.0, &["llm"])]);
     rig.handle.reload(s).unwrap();
-    assert_eq!(rig.handle.classes().rules("voice").unwrap().max_wait, Some(secs(1.0)));
+    assert_eq!(
+        rig.handle.classes().rules("voice").unwrap().max_wait,
+        Some(secs(1.0))
+    );
     rig.chat("big").await;
     let t = Instant::now();
     drop(rig.lease("voice", 7000, true, "gpu-tts").await);

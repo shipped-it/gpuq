@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH gpuq-hold 1  "gpuq 0.4.1" 
+.TH gpuq-hold 1  "gpuq 0.4.1 (af23e597c1-dirty)" 
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH NAME
@@ -8,7 +8,7 @@ gpuq\-hold \- Hold a lease until Ctrl\-C
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH SYNOPSIS
-\fBgpuq hold\fR [\fB\-\-api\fR] [\fB\-\-class\fR] [\fB\-\-vram\fR] [\fB\-\-name\fR] [\fB\-\-card\fR] [\fB\-\-cards\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+\fBgpuq hold\fR [\fB\-\-api\fR] [\fB\-\-class\fR] [\fB\-\-vram\fR] [\fB\-\-name\fR] [\fB\-\-until\-release\fR] [\fB\-\-card\fR] [\fB\-\-cards\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fICMD\fR] 
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH DESCRIPTION
@@ -20,14 +20,17 @@ Hold a lease until Ctrl\-C
 \fB\-\-api\fR \fI<HOST:PORT>\fR
 Address of the gpuq control API (default: $GPUQ_API, else 127.0.0.1:9390)
 .TP
-\fB\-\-class\fR \fI<CLASS>\fR [default: batch]
-Priority class from gpuq\*(Aqs [classes] table
+\fB\-\-class\fR \fI<CLASS>\fR
+Priority class from gpuq\*(Aqs config (`gpuq check\-config` lists them). Default: batch
 .TP
-\fB\-\-vram\fR \fI<VRAM>\fR [default: all]
-VRAM to reserve, e.g. 8G, 3000M or all
+\fB\-\-vram\fR \fI<VRAM>\fR
+VRAM to reserve, e.g. 8G, 3000M or all. Default: the class\*(Aqs vram, else all
 .TP
-\fB\-\-name\fR \fI<NAME>\fR [default: manual]
-Lease name shown in `gpuq status`
+\fB\-\-name\fR \fI<NAME>\fR
+Who holds it: shown in `gpuq status`, and the name `gpuq release \-\-owner` takes. Default: the command\*(Aqs basename, else "manual"
+.TP
+\fB\-\-until\-release\fR
+Let gpuq hold the lease itself until `gpuq release \-\-owner NAME`, and return at once (granted or queued). Asking again is harmless
 .TP
 \fB\-\-card\fR \fI<NAME|LIST|all|any>\fR
 Card to hold: a name from `gpuq status`, a comma list, `all` or `any`. Default: any card with room
@@ -37,5 +40,8 @@ Hold this many cards at once, any that have room
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help
+.TP
+[\fICMD\fR]
+Run this command and hold the lease exactly as long as it lives (watched by gpuq, so it ends with the process even if this `gpuq` is killed). The command starts at once, whether the lease is granted yet or not
 .SH SEE ALSO
 \fBgpuq\fR(1)

@@ -555,7 +555,11 @@ fn proc_scan(cards: Vec<(String, PathBuf, String)>, elevate: Vec<String>) -> cra
                     serde_json::to_value(scan.holders).unwrap_or_default()
                 } else {
                     let exe = std::env::current_exe()
-                        .map(|p| p.to_string_lossy().trim_end_matches(" (deleted)").to_owned())
+                        .map(|p| {
+                            p.to_string_lossy()
+                                .trim_end_matches(" (deleted)")
+                                .to_owned()
+                        })
                         .unwrap_or_else(|_| "gpuq".into());
                     let mut argv = elevate.clone();
                     argv.extend([exe, "scan-drm".into(), "--sysfs".into()]);
@@ -630,7 +634,10 @@ fn reload_config(
     *cur = applied;
     let mut msg = "reloaded: classes, class rules and scheduling settings applied".to_owned();
     if !restart.is_empty() {
-        msg.push_str(&format!("; changed but needs a restart: {}", restart.join(", ")));
+        msg.push_str(&format!(
+            "; changed but needs a restart: {}",
+            restart.join(", ")
+        ));
     }
     tracing::info!("{msg}");
     Ok(msg)

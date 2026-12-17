@@ -75,7 +75,10 @@ async fn a_hold_with_a_pid_ends_when_the_process_is_killed() {
     let api = api_with(|_| {}).await;
     let mut child = Command::new("sleep").arg("30").spawn().unwrap();
     let (status, v) = api
-        .post("/hold", json!({"class": "game", "name": "g", "pid": child.id()}))
+        .post(
+            "/hold",
+            json!({"class": "game", "name": "g", "pid": child.id()}),
+        )
         .await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(v["state"], "granted", "{v}");
@@ -100,7 +103,10 @@ async fn a_hold_with_a_pid_ends_when_the_process_exits() {
     let api = api_with(|_| {}).await;
     let mut child = Command::new("sleep").arg("0.5").spawn().unwrap();
     let (status, v) = api
-        .post("/hold", json!({"class": "game", "name": "g", "pid": child.id()}))
+        .post(
+            "/hold",
+            json!({"class": "game", "name": "g", "pid": child.id()}),
+        )
         .await;
     assert_eq!(status, 200, "{v}");
     assert!(held(&api.rig.status().await, "g"));
@@ -108,7 +114,10 @@ async fn a_hold_with_a_pid_ends_when_the_process_exits() {
     assert!(status_within(&api.rig, Duration::from_secs(1), |s| s.leases.is_empty()).await);
     // A process that is already gone holds nothing.
     let (status, v) = api
-        .post("/hold", json!({"class": "game", "name": "g", "pid": child.id()}))
+        .post(
+            "/hold",
+            json!({"class": "game", "name": "g", "pid": child.id()}),
+        )
         .await;
     assert_eq!(status, 409, "{v}");
 }
@@ -123,7 +132,9 @@ async fn until_release_and_release_by_owner_are_idempotent() {
     assert_eq!((status, v["new"].clone()), (200, json!(false)), "{v}");
     assert_eq!(api.rig.status().await.leases.len(), 1);
     // Another class under the same owner is a mistake, not a second lease.
-    let (status, _) = api.post("/hold", json!({"class": "batch", "name": "steam"})).await;
+    let (status, _) = api
+        .post("/hold", json!({"class": "batch", "name": "steam"}))
+        .await;
     assert_eq!(status, 409);
     let (_, text) = api.get("/status").await;
     let st: Value = serde_json::from_str(&text).unwrap();
@@ -136,7 +147,10 @@ async fn until_release_and_release_by_owner_are_idempotent() {
     assert!(api.rig.status().await.leases.is_empty());
     let (status, v) = api.post("/release", json!({"owner": "steam"})).await;
     assert_eq!(status, 200, "{v}");
-    assert!(v["message"].as_str().unwrap().contains("holds nothing"), "{v}");
+    assert!(
+        v["message"].as_str().unwrap().contains("holds nothing"),
+        "{v}"
+    );
 }
 
 #[tokio::test]
@@ -154,7 +168,9 @@ async fn an_exclusive_hold_evicts_denies_and_makes_the_llm_wait() {
         .lease_ok(json!({"class": "voice", "vram": "7G", "name": "tts"}))
         .await;
     voice.until("granted").await;
-    let (status, v) = api.post("/hold", json!({"class": "game", "name": "steam"})).await;
+    let (status, v) = api
+        .post("/hold", json!({"class": "game", "name": "steam"}))
+        .await;
     assert_eq!(status, 200, "{v}");
     voice.until("revoked").await;
     // unload_llm: no waiting for the LLM to go idle (idle is 30 s here).
@@ -164,12 +180,19 @@ async fn an_exclusive_hold_evicts_denies_and_makes_the_llm_wait() {
         api.rig.status().await.queue
     );
     // A denied class is answered at once, with the hint.
-    let (status, v) = api.post_lease_raw(json!({"class": "interactive", "vram": "1G"})).await;
+    let (status, v) = api
+        .post_lease_raw(json!({"class": "interactive", "vram": "1G"}))
+        .await;
     assert_eq!(status, 409, "{v}");
     let err = v["error"].as_str().unwrap();
-    assert!(err.contains("game/steam") && err.contains("use the CPU"), "{err}");
+    assert!(
+        err.contains("game/steam") && err.contains("use the CPU"),
+        "{err}"
+    );
     // Voice asks again: it waits, and says for whom.
-    let (_, mut voice2) = api.lease(json!({"class": "voice", "vram": "7G", "name": "tts"})).await;
+    let (_, mut voice2) = api
+        .lease(json!({"class": "voice", "vram": "7G", "name": "tts"}))
+        .await;
     voice2.until("queued").await;
     // The LLM waits too, with a reason that names the holder.
     let chat = api.rig.spawn_chat("big");
@@ -177,7 +200,8 @@ async fn an_exclusive_hold_evicts_denies_and_makes_the_llm_wait() {
         status_within(&api.rig, Duration::from_secs(2), |s| s
             .queue
             .iter()
-            .any(|q| q.kind == gpuq::arbiter::WaiterKind::Llm && q.why.contains("game/steam holds the card exclusively")))
+            .any(|q| q.kind == gpuq::arbiter::WaiterKind::Llm
+                && q.why.contains("game/steam holds the card exclusively")))
         .await,
         "{:?}",
         api.rig.status().await.queue
@@ -207,7 +231,8 @@ async fn hooks_run_on_hold_and_on_release() {
         g.on_release = b;
     })
     .await;
-    api.post("/hold", json!({"class": "game", "name": "steam"})).await;
+    api.post("/hold", json!({"class": "game", "name": "steam"}))
+        .await;
     let read = |f: &std::path::Path| std::fs::read_to_string(f).unwrap_or_default();
     for _ in 0..50 {
         if !read(&on).is_empty() {
@@ -254,7 +279,8 @@ async fn holds_are_taken_up_again_after_a_restart() {
     let rig2 = Rig::start(|s| s.classes = classes(|_| {})).await;
     let second = Holds::new(Some(file.clone()));
     second.restore(&rig2.handle);
-    rig2.wait_for(|s, _| s.leases.iter().any(|l| l.name == "steam" && l.id == id)).await;
+    rig2.wait_for(|s, _| s.leases.iter().any(|l| l.name == "steam" && l.id == id))
+        .await;
     assert!(second.get("gone").is_none());
     let _ = std::fs::remove_file(&file);
 }

@@ -7,9 +7,9 @@
 //! Durations are written as seconds (integer or float) and exposed as [`Duration`].
 
 mod card;
+mod class;
 mod desktop;
 mod immich;
-mod class;
 mod service;
 mod vram;
 
@@ -20,13 +20,13 @@ use std::time::Duration;
 
 use serde::{Deserialize, Deserializer};
 
-use crate::arbiter::{ClassTuning, Classes, LlmPlan, ClassRules, Settings, Tuning};
+use crate::arbiter::{ClassRules, ClassTuning, Classes, LlmPlan, Settings, Tuning};
 use crate::Mib;
 
 pub use card::{default_env_vars, CardList, CardSpec, GpuCard};
+pub use class::{parse_duration, ClassCfg};
 pub use desktop::{Desktop, Offload, Policy as DesktopPolicy};
 pub use immich::Immich;
-pub use class::{parse_duration, ClassCfg};
 pub use service::{Flavor, Service, ServiceGate, ServiceKind, ServiceSpec};
 pub use vram::{parse_vram, VramParseError};
 
@@ -705,7 +705,9 @@ impl Config {
             }
             for t in &cfg.evict {
                 if !prio.contains_key(t) || t == "llm" {
-                    p.push(format!("class.{name}: evict: unknown class {t:?} (for the LLM use unload_llm)"));
+                    p.push(format!(
+                        "class.{name}: evict: unknown class {t:?} (for the LLM use unload_llm)"
+                    ));
                 }
             }
             for t in &cfg.deny {
@@ -717,7 +719,9 @@ impl Config {
                 }
             }
             if cfg.exclusive && cfg.yieldable == Some(true) {
-                p.push(format!("class.{name}: an exclusive class cannot be yieldable"));
+                p.push(format!(
+                    "class.{name}: an exclusive class cannot be yieldable"
+                ));
             }
             for a in &cfg.aliases {
                 if prio.contains_key(a) {
@@ -726,7 +730,9 @@ impl Config {
                     ));
                 }
                 if let Some(other) = seen_alias.insert(a, name) {
-                    p.push(format!("alias {a:?} is used by class.{other} and class.{name}"));
+                    p.push(format!(
+                        "alias {a:?} is used by class.{other} and class.{name}"
+                    ));
                 }
             }
         }
@@ -876,7 +882,9 @@ impl Config {
             let idle = match p.idle {
                 crate::arbiter::IdleWait::Auto if p.prio > classes.llm() => "gap".to_string(),
                 crate::arbiter::IdleWait::Auto => "none".to_string(),
-                crate::arbiter::IdleWait::Idle => format!("idle ({}s)", self.llm.idle.as_secs_f64()),
+                crate::arbiter::IdleWait::Idle => {
+                    format!("idle ({}s)", self.llm.idle.as_secs_f64())
+                }
                 other => other.to_string(),
             };
             if n.as_str() != "llm" {
@@ -911,7 +919,11 @@ impl Config {
             if !p.on_hold.is_empty() || !p.on_release.is_empty() {
                 f.push("hooks".into());
             }
-            let al: Vec<&str> = classes.aliases().filter(|(_, t)| t == n).map(|(a, _)| a).collect();
+            let al: Vec<&str> = classes
+                .aliases()
+                .filter(|(_, t)| t == n)
+                .map(|(a, _)| a)
+                .collect();
             if !al.is_empty() {
                 f.push(format!("deprecated aliases {}", al.join(",")));
             }

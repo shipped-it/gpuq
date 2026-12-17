@@ -188,14 +188,24 @@ impl TestApi {
 
     /// POST a JSON body to `path`.
     pub async fn post(&self, path: &str, body: Value) -> (u16, Value) {
-        let r = client().post(self.url(path)).json(&body).send().await.unwrap();
+        let r = client()
+            .post(self.url(path))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
         let status = r.status().as_u16();
         (status, r.json().await.unwrap_or(Value::Null))
     }
 
     /// POST /lease and read the JSON answer of a refusal (or the first event).
     pub async fn post_lease_raw(&self, body: Value) -> (u16, Value) {
-        let r = client().post(self.url("/lease")).json(&body).send().await.unwrap();
+        let r = client()
+            .post(self.url("/lease"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
         let status = r.status().as_u16();
         if status == 200 {
             return (status, Value::Null);

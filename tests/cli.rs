@@ -250,12 +250,32 @@ async fn class_and_label_run_a_job() {
     let api = api().await;
     let d = run(
         api.addr,
-        &["run", "--class", "interactive", "--label", "bench x", "--vram", "1G", "--", "true"],
+        &[
+            "run",
+            "--class",
+            "interactive",
+            "--label",
+            "bench x",
+            "--vram",
+            "1G",
+            "--",
+            "true",
+        ],
     )
     .await;
     assert_eq!(d.rc, 0, "{}", d.err);
-    let hist: Vec<String> = api.rig.status().await.history.into_iter().map(|h| h.msg).collect();
-    assert!(hist.iter().any(|m| m.contains("interactive/bench x")), "{hist:?}");
+    let hist: Vec<String> = api
+        .rig
+        .status()
+        .await
+        .history
+        .into_iter()
+        .map(|h| h.msg)
+        .collect();
+    assert!(
+        hist.iter().any(|m| m.contains("interactive/bench x")),
+        "{hist:?}"
+    );
 }
 
 #[tokio::test]
@@ -581,7 +601,9 @@ async fn card_and_cards_cannot_be_combined() {
 #[tokio::test]
 async fn release_ends_a_hold_and_stops_a_run() {
     let api = api().await;
-    let hold = gpuq(api.addr, &["hold", "--vram", "1G", "--label", "forgotten"]).spawn().unwrap();
+    let hold = gpuq(api.addr, &["hold", "--vram", "1G", "--label", "forgotten"])
+        .spawn()
+        .unwrap();
     assert!(
         status_within(&api.rig, Duration::from_secs(5), |s| s
             .leases
@@ -595,12 +617,18 @@ async fn release_ends_a_hold_and_stops_a_run() {
     assert_eq!(d.rc, 0, "{}", d.err);
     assert!(d.err.contains("released by `gpuq release`"), "{}", d.err);
     // A non-yieldable run gets SIGTERM and does not re-adopt.
-    let job = gpuq(api.addr, &["run", "--vram", "1G", "--name", "job", "--", "sleep", "30"])
-        .spawn()
-        .unwrap();
+    let job = gpuq(
+        api.addr,
+        &["run", "--vram", "1G", "--name", "job", "--", "sleep", "30"],
+    )
+    .spawn()
+    .unwrap();
     assert!(
-        status_within(&api.rig, Duration::from_secs(5), |s| s.leases.iter().any(|l| l.name == "job"))
-            .await
+        status_within(&api.rig, Duration::from_secs(5), |s| s
+            .leases
+            .iter()
+            .any(|l| l.name == "job"))
+        .await
     );
     assert_eq!(run(api.addr, &["release", "job"]).await.rc, 0);
     let d = finish(job).await;
@@ -613,9 +641,12 @@ async fn release_ends_a_hold_and_stops_a_run() {
 #[tokio::test]
 async fn hold_with_a_command_lasts_as_long_as_the_command() {
     let api = api().await;
-    let child = gpuq(api.addr, &["hold", "--class", "realtime", "--", "sleep", "1"])
-        .spawn()
-        .unwrap();
+    let child = gpuq(
+        api.addr,
+        &["hold", "--class", "realtime", "--", "sleep", "1"],
+    )
+    .spawn()
+    .unwrap();
     assert!(
         status_within(&api.rig, Duration::from_secs(3), |s| s
             .leases
@@ -632,7 +663,16 @@ async fn hold_with_a_command_lasts_as_long_as_the_command() {
 #[tokio::test]
 async fn hold_until_release_returns_at_once_and_release_owner_ends_it() {
     let api = api().await;
-    let args = ["hold", "--class", "realtime", "--vram", "1G", "--until-release", "--owner", "toggle"];
+    let args = [
+        "hold",
+        "--class",
+        "realtime",
+        "--vram",
+        "1G",
+        "--until-release",
+        "--owner",
+        "toggle",
+    ];
     let d = run(api.addr, &args).await;
     assert_eq!(d.rc, 0, "{}", d.err);
     assert!(d.out.contains("realtime/toggle holds the GPU"), "{}", d.out);
@@ -641,7 +681,11 @@ async fn hold_until_release_returns_at_once_and_release_owner_ends_it() {
     assert!(d.out.contains("already held"), "{}", d.out);
     assert_eq!(api.rig.status().await.leases.len(), 1);
     let d = run(api.addr, &["status"]).await;
-    assert!(d.out.contains("until `gpuq release --owner toggle`"), "{}", d.out);
+    assert!(
+        d.out.contains("until `gpuq release --owner toggle`"),
+        "{}",
+        d.out
+    );
     for _ in 0..2 {
         let d = run(api.addr, &["release", "--owner", "toggle"]).await;
         assert_eq!(d.rc, 0, "{}", d.err);

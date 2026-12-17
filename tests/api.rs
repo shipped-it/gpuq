@@ -470,7 +470,10 @@ async fn release_revokes_a_lease_and_tells_its_client() {
     ev.until("granted").await;
     let (status, body) = api.post("/release", json!({"id": "stuck"})).await;
     assert_eq!(status, 200, "{body}");
-    assert!(body["message"].as_str().unwrap().contains("released"), "{body}");
+    assert!(
+        body["message"].as_str().unwrap().contains("released"),
+        "{body}"
+    );
     ev.until("revoked").await;
     assert!(api.rig.status().await.leases.is_empty());
     let (status, body) = api.post("/release", json!({"id": "stuck"})).await;
@@ -503,7 +506,10 @@ async fn status_json_has_schema_and_version() {
     assert_eq!(status, 200);
     let v: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["schema"], 1);
-    assert!(v["version"].as_str().unwrap().starts_with(env!("CARGO_PKG_VERSION")));
+    assert!(v["version"]
+        .as_str()
+        .unwrap()
+        .starts_with(env!("CARGO_PKG_VERSION")));
     assert!(v.get("wait_stats").is_none(), "wait stats are opt-in");
 }
 
@@ -521,5 +527,11 @@ async fn procs_attributes_processes_to_leases() {
     ev.until("granted").await;
     let (_, text) = api.get("/procs").await;
     let v: Value = serde_json::from_str(&text).unwrap();
-    assert!(v["gpu0"][0]["lease"].as_str().unwrap().contains("batch/owner"), "{v}");
+    assert!(
+        v["gpu0"][0]["lease"]
+            .as_str()
+            .unwrap()
+            .contains("batch/owner"),
+        "{v}"
+    );
 }

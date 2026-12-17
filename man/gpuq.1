@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH gpuq 1  "gpuq 0.4.1" 
+.TH gpuq 1  "gpuq 0.4.1 (af23e597c1-dirty)" 
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH NAME
@@ -43,6 +43,18 @@ Run a command under a GPU lease
 .TP
 gpuq\-hold(1)
 Hold a lease until Ctrl\-C
+.TP
+gpuq\-release(1)
+End someone\*(Aqs lease (by lease id, or by name when only one lease has it), or drop a queued job by name. Its `gpuq run` asks the job to stop
+.TP
+gpuq\-procs(1)
+List the processes using VRAM on each card and the lease each belongs to, so GPU use without a lease shows up. Scans once, when asked
+.TP
+gpuq\-why(1)
+Explain a lease or queued job: what it holds or waits for, and why
+.TP
+gpuq\-reload(1)
+Re\-read the config and apply classes and scheduling settings without a restart (the same as SIGHUP). Says which changes need a restart
 .TP
 gpuq\-desktop(1)
 Show or change what gpuq does with the desktop ([desktop] in the config)

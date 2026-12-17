@@ -32,6 +32,10 @@ complete -c gpuq -n "__fish_gpuq_needs_command" -f -a "check-config" -d 'Load an
 complete -c gpuq -n "__fish_gpuq_needs_command" -f -a "status" -d 'Show the arbiter state, leases and queue'
 complete -c gpuq -n "__fish_gpuq_needs_command" -f -a "run" -d 'Run a command under a GPU lease'
 complete -c gpuq -n "__fish_gpuq_needs_command" -f -a "hold" -d 'Hold a lease until Ctrl-C'
+complete -c gpuq -n "__fish_gpuq_needs_command" -f -a "release" -d 'End someone\'s lease (by lease id, or by name when only one lease has it), or drop a queued job by name. Its `gpuq run` asks the job to stop'
+complete -c gpuq -n "__fish_gpuq_needs_command" -f -a "procs" -d 'List the processes using VRAM on each card and the lease each belongs to, so GPU use without a lease shows up. Scans once, when asked'
+complete -c gpuq -n "__fish_gpuq_needs_command" -f -a "why" -d 'Explain a lease or queued job: what it holds or waits for, and why'
+complete -c gpuq -n "__fish_gpuq_needs_command" -f -a "reload" -d 'Re-read the config and apply classes and scheduling settings without a restart (the same as SIGHUP). Says which changes need a restart'
 complete -c gpuq -n "__fish_gpuq_needs_command" -f -a "desktop" -d 'Show or change what gpuq does with the desktop ([desktop] in the config)'
 complete -c gpuq -n "__fish_gpuq_needs_command" -f -a "scan-drm" -d 'Print the processes that hold a card as JSON (run by the daemon through `elevate`)'
 complete -c gpuq -n "__fish_gpuq_needs_command" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
@@ -46,9 +50,9 @@ complete -c gpuq -n "__fish_gpuq_using_subcommand check-config" -s h -l help -d 
 complete -c gpuq -n "__fish_gpuq_using_subcommand status" -l api -d 'Address of the gpuq control API (default: $GPUQ_API, else 127.0.0.1:9390)' -r
 complete -c gpuq -n "__fish_gpuq_using_subcommand status" -l json -d 'Print the state as JSON'
 complete -c gpuq -n "__fish_gpuq_using_subcommand status" -s h -l help -d 'Print help'
-complete -c gpuq -n "__fish_gpuq_using_subcommand run" -l class -d 'Priority class from gpuq\'s [classes] table' -r
-complete -c gpuq -n "__fish_gpuq_using_subcommand run" -l vram -d 'VRAM to reserve, e.g. 8G, 3000M or all' -r
-complete -c gpuq -n "__fish_gpuq_using_subcommand run" -l name -d 'Lease name shown in `gpuq status` (default: the command\'s basename)' -r
+complete -c gpuq -n "__fish_gpuq_using_subcommand run" -l class -d 'Priority class from gpuq\'s config (`gpuq check-config` lists them). Default: batch' -r
+complete -c gpuq -n "__fish_gpuq_using_subcommand run" -l vram -d 'VRAM to reserve, e.g. 8G, 3000M or all. Default: the class\'s vram, else all' -r
+complete -c gpuq -n "__fish_gpuq_using_subcommand run" -l name -l label -d 'Free text shown in `gpuq status` and the log (default: the command\'s basename). Drives no behaviour' -r
 complete -c gpuq -n "__fish_gpuq_using_subcommand run" -l yield-signal -d 'Signal sent on a yield request, e.g. SIGUSR1 or TERM. Default: gpuq\'s `[run] yield_signal`, else SIGUSR1' -r
 complete -c gpuq -n "__fish_gpuq_using_subcommand run" -l card -d 'Card to run on: a name from `gpuq status`, a comma list such as gpu0,gpu1 for several cards at once, `all` for every card, or `any`. Default: any card with room' -r
 complete -c gpuq -n "__fish_gpuq_using_subcommand run" -l cards -d 'Run on this many cards at once, any that have room. --vram applies to each card' -r
@@ -56,13 +60,24 @@ complete -c gpuq -n "__fish_gpuq_using_subcommand run" -l api -d 'Address of the
 complete -c gpuq -n "__fish_gpuq_using_subcommand run" -l yieldable -d 'Signal the job when something more important needs the card'
 complete -c gpuq -n "__fish_gpuq_using_subcommand run" -l fallback -d 'If gpuq is not running, run the command anyway'
 complete -c gpuq -n "__fish_gpuq_using_subcommand run" -s h -l help -d 'Print help'
-complete -c gpuq -n "__fish_gpuq_using_subcommand hold" -l class -d 'Priority class from gpuq\'s [classes] table' -r
-complete -c gpuq -n "__fish_gpuq_using_subcommand hold" -l vram -d 'VRAM to reserve, e.g. 8G, 3000M or all' -r
-complete -c gpuq -n "__fish_gpuq_using_subcommand hold" -l name -d 'Lease name shown in `gpuq status`' -r
+complete -c gpuq -n "__fish_gpuq_using_subcommand hold" -l class -d 'Priority class from gpuq\'s config (`gpuq check-config` lists them). Default: batch' -r
+complete -c gpuq -n "__fish_gpuq_using_subcommand hold" -l vram -d 'VRAM to reserve, e.g. 8G, 3000M or all. Default: the class\'s vram, else all' -r
+complete -c gpuq -n "__fish_gpuq_using_subcommand hold" -l name -l label -l owner -d 'Who holds it: shown in `gpuq status`, and the name `gpuq release --owner` takes. Default: the command\'s basename, else "manual"' -r
 complete -c gpuq -n "__fish_gpuq_using_subcommand hold" -l card -d 'Card to hold: a name from `gpuq status`, a comma list, `all` or `any`. Default: any card with room' -r
 complete -c gpuq -n "__fish_gpuq_using_subcommand hold" -l cards -d 'Hold this many cards at once, any that have room' -r
 complete -c gpuq -n "__fish_gpuq_using_subcommand hold" -l api -d 'Address of the gpuq control API (default: $GPUQ_API, else 127.0.0.1:9390)' -r
+complete -c gpuq -n "__fish_gpuq_using_subcommand hold" -l until-release -d 'Let gpuq hold the lease itself until `gpuq release --owner NAME`, and return at once (granted or queued). Asking again is harmless'
 complete -c gpuq -n "__fish_gpuq_using_subcommand hold" -s h -l help -d 'Print help'
+complete -c gpuq -n "__fish_gpuq_using_subcommand release" -l owner -d 'End whatever NAME holds (a `gpuq hold --owner NAME`, or the lease named NAME). Nothing held is not an error' -r
+complete -c gpuq -n "__fish_gpuq_using_subcommand release" -l api -d 'Address of the gpuq control API (default: $GPUQ_API, else 127.0.0.1:9390)' -r
+complete -c gpuq -n "__fish_gpuq_using_subcommand release" -s h -l help -d 'Print help'
+complete -c gpuq -n "__fish_gpuq_using_subcommand procs" -l api -d 'Address of the gpuq control API (default: $GPUQ_API, else 127.0.0.1:9390)' -r
+complete -c gpuq -n "__fish_gpuq_using_subcommand procs" -l json -d 'Print JSON'
+complete -c gpuq -n "__fish_gpuq_using_subcommand procs" -s h -l help -d 'Print help'
+complete -c gpuq -n "__fish_gpuq_using_subcommand why" -l api -d 'Address of the gpuq control API (default: $GPUQ_API, else 127.0.0.1:9390)' -r
+complete -c gpuq -n "__fish_gpuq_using_subcommand why" -s h -l help -d 'Print help'
+complete -c gpuq -n "__fish_gpuq_using_subcommand reload" -l api -d 'Address of the gpuq control API (default: $GPUQ_API, else 127.0.0.1:9390)' -r
+complete -c gpuq -n "__fish_gpuq_using_subcommand reload" -s h -l help -d 'Print help'
 complete -c gpuq -n "__fish_gpuq_using_subcommand desktop; and not __fish_seen_subcommand_from status release restore help" -l api -d 'Address of the gpuq control API (default: $GPUQ_API, else 127.0.0.1:9390)' -r
 complete -c gpuq -n "__fish_gpuq_using_subcommand desktop; and not __fish_seen_subcommand_from status release restore help" -s h -l help -d 'Print help'
 complete -c gpuq -n "__fish_gpuq_using_subcommand desktop; and not __fish_seen_subcommand_from status release restore help" -f -a "status" -d 'Show the state, why, and the processes on the card (the default)'
@@ -86,14 +101,18 @@ complete -c gpuq -n "__fish_gpuq_using_subcommand scan-drm" -l sysfs -r -F
 complete -c gpuq -n "__fish_gpuq_using_subcommand scan-drm" -l pci -r
 complete -c gpuq -n "__fish_gpuq_using_subcommand scan-drm" -l api -d 'Address of the gpuq control API (default: $GPUQ_API, else 127.0.0.1:9390)' -r
 complete -c gpuq -n "__fish_gpuq_using_subcommand scan-drm" -s h -l help -d 'Print help'
-complete -c gpuq -n "__fish_gpuq_using_subcommand help; and not __fish_seen_subcommand_from daemon check-config status run hold desktop scan-drm help" -f -a "daemon" -d 'Run the daemon'
-complete -c gpuq -n "__fish_gpuq_using_subcommand help; and not __fish_seen_subcommand_from daemon check-config status run hold desktop scan-drm help" -f -a "check-config" -d 'Load and validate the config, then exit'
-complete -c gpuq -n "__fish_gpuq_using_subcommand help; and not __fish_seen_subcommand_from daemon check-config status run hold desktop scan-drm help" -f -a "status" -d 'Show the arbiter state, leases and queue'
-complete -c gpuq -n "__fish_gpuq_using_subcommand help; and not __fish_seen_subcommand_from daemon check-config status run hold desktop scan-drm help" -f -a "run" -d 'Run a command under a GPU lease'
-complete -c gpuq -n "__fish_gpuq_using_subcommand help; and not __fish_seen_subcommand_from daemon check-config status run hold desktop scan-drm help" -f -a "hold" -d 'Hold a lease until Ctrl-C'
-complete -c gpuq -n "__fish_gpuq_using_subcommand help; and not __fish_seen_subcommand_from daemon check-config status run hold desktop scan-drm help" -f -a "desktop" -d 'Show or change what gpuq does with the desktop ([desktop] in the config)'
-complete -c gpuq -n "__fish_gpuq_using_subcommand help; and not __fish_seen_subcommand_from daemon check-config status run hold desktop scan-drm help" -f -a "scan-drm" -d 'Print the processes that hold a card as JSON (run by the daemon through `elevate`)'
-complete -c gpuq -n "__fish_gpuq_using_subcommand help; and not __fish_seen_subcommand_from daemon check-config status run hold desktop scan-drm help" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
+complete -c gpuq -n "__fish_gpuq_using_subcommand help; and not __fish_seen_subcommand_from daemon check-config status run hold release procs why reload desktop scan-drm help" -f -a "daemon" -d 'Run the daemon'
+complete -c gpuq -n "__fish_gpuq_using_subcommand help; and not __fish_seen_subcommand_from daemon check-config status run hold release procs why reload desktop scan-drm help" -f -a "check-config" -d 'Load and validate the config, then exit'
+complete -c gpuq -n "__fish_gpuq_using_subcommand help; and not __fish_seen_subcommand_from daemon check-config status run hold release procs why reload desktop scan-drm help" -f -a "status" -d 'Show the arbiter state, leases and queue'
+complete -c gpuq -n "__fish_gpuq_using_subcommand help; and not __fish_seen_subcommand_from daemon check-config status run hold release procs why reload desktop scan-drm help" -f -a "run" -d 'Run a command under a GPU lease'
+complete -c gpuq -n "__fish_gpuq_using_subcommand help; and not __fish_seen_subcommand_from daemon check-config status run hold release procs why reload desktop scan-drm help" -f -a "hold" -d 'Hold a lease until Ctrl-C'
+complete -c gpuq -n "__fish_gpuq_using_subcommand help; and not __fish_seen_subcommand_from daemon check-config status run hold release procs why reload desktop scan-drm help" -f -a "release" -d 'End someone\'s lease (by lease id, or by name when only one lease has it), or drop a queued job by name. Its `gpuq run` asks the job to stop'
+complete -c gpuq -n "__fish_gpuq_using_subcommand help; and not __fish_seen_subcommand_from daemon check-config status run hold release procs why reload desktop scan-drm help" -f -a "procs" -d 'List the processes using VRAM on each card and the lease each belongs to, so GPU use without a lease shows up. Scans once, when asked'
+complete -c gpuq -n "__fish_gpuq_using_subcommand help; and not __fish_seen_subcommand_from daemon check-config status run hold release procs why reload desktop scan-drm help" -f -a "why" -d 'Explain a lease or queued job: what it holds or waits for, and why'
+complete -c gpuq -n "__fish_gpuq_using_subcommand help; and not __fish_seen_subcommand_from daemon check-config status run hold release procs why reload desktop scan-drm help" -f -a "reload" -d 'Re-read the config and apply classes and scheduling settings without a restart (the same as SIGHUP). Says which changes need a restart'
+complete -c gpuq -n "__fish_gpuq_using_subcommand help; and not __fish_seen_subcommand_from daemon check-config status run hold release procs why reload desktop scan-drm help" -f -a "desktop" -d 'Show or change what gpuq does with the desktop ([desktop] in the config)'
+complete -c gpuq -n "__fish_gpuq_using_subcommand help; and not __fish_seen_subcommand_from daemon check-config status run hold release procs why reload desktop scan-drm help" -f -a "scan-drm" -d 'Print the processes that hold a card as JSON (run by the daemon through `elevate`)'
+complete -c gpuq -n "__fish_gpuq_using_subcommand help; and not __fish_seen_subcommand_from daemon check-config status run hold release procs why reload desktop scan-drm help" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
 complete -c gpuq -n "__fish_gpuq_using_subcommand help; and __fish_seen_subcommand_from desktop" -f -a "status" -d 'Show the state, why, and the processes on the card (the default)'
 complete -c gpuq -n "__fish_gpuq_using_subcommand help; and __fish_seen_subcommand_from desktop" -f -a "release" -d 'Free the card now: move or stop the desktop as the policy says'
 complete -c gpuq -n "__fish_gpuq_using_subcommand help; and __fish_seen_subcommand_from desktop" -f -a "restore" -d 'Give the desktop back now, and hold off automatic releases'

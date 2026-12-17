@@ -60,9 +60,10 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (run)
 _arguments "${_arguments_options[@]}" : \
-'--class=[Priority class from gpuq'\''s \[classes\] table]:CLASS:_default' \
-'--vram=[VRAM to reserve, e.g. 8G, 3000M or all]:VRAM:_default' \
-'--name=[Lease name shown in \`gpuq status\` (default\: the command'\''s basename)]:NAME:_default' \
+'--class=[Priority class from gpuq'\''s config (\`gpuq check-config\` lists them). Default\: batch]:CLASS:_default' \
+'--vram=[VRAM to reserve, e.g. 8G, 3000M or all. Default\: the class'\''s vram, else all]:VRAM:_default' \
+'--name=[Free text shown in \`gpuq status\` and the log (default\: the command'\''s basename). Drives no behaviour]:NAME:_default' \
+'--label=[Free text shown in \`gpuq status\` and the log (default\: the command'\''s basename). Drives no behaviour]:NAME:_default' \
 '--yield-signal=[Signal sent on a yield request, e.g. SIGUSR1 or TERM. Default\: gpuq'\''s \`\[run\] yield_signal\`, else SIGUSR1]:SIGNAL:_default' \
 '--card=[Card to run on\: a name from \`gpuq status\`, a comma list such as gpu0,gpu1 for several cards at once, \`all\` for every card, or \`any\`. Default\: any card with room]:NAME|LIST|all|any:_default' \
 '(--card)--cards=[Run on this many cards at once, any that have room. --vram applies to each card]:N:_default' \
@@ -76,11 +77,47 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (hold)
 _arguments "${_arguments_options[@]}" : \
-'--class=[Priority class from gpuq'\''s \[classes\] table]:CLASS:_default' \
-'--vram=[VRAM to reserve, e.g. 8G, 3000M or all]:VRAM:_default' \
-'--name=[Lease name shown in \`gpuq status\`]:NAME:_default' \
+'--class=[Priority class from gpuq'\''s config (\`gpuq check-config\` lists them). Default\: batch]:CLASS:_default' \
+'--vram=[VRAM to reserve, e.g. 8G, 3000M or all. Default\: the class'\''s vram, else all]:VRAM:_default' \
+'--name=[Who holds it\: shown in \`gpuq status\`, and the name \`gpuq release --owner\` takes. Default\: the command'\''s basename, else "manual"]:NAME:_default' \
+'--label=[Who holds it\: shown in \`gpuq status\`, and the name \`gpuq release --owner\` takes. Default\: the command'\''s basename, else "manual"]:NAME:_default' \
+'--owner=[Who holds it\: shown in \`gpuq status\`, and the name \`gpuq release --owner\` takes. Default\: the command'\''s basename, else "manual"]:NAME:_default' \
 '--card=[Card to hold\: a name from \`gpuq status\`, a comma list, \`all\` or \`any\`. Default\: any card with room]:NAME|LIST|all|any:_default' \
 '(--card)--cards=[Hold this many cards at once, any that have room]:N:_default' \
+'--api=[Address of the gpuq control API (default\: \$GPUQ_API, else 127.0.0.1\:9390)]:HOST:PORT:_default' \
+'()--until-release[Let gpuq hold the lease itself until \`gpuq release --owner NAME\`, and return at once (granted or queued). Asking again is harmless]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'*::cmd -- Run this command and hold the lease exactly as long as it lives (watched by gpuq, so it ends with the process even if this `gpuq` is killed). The command starts at once, whether the lease is granted yet or not:_default' \
+&& ret=0
+;;
+(release)
+_arguments "${_arguments_options[@]}" : \
+'--owner=[End whatever NAME holds (a \`gpuq hold --owner NAME\`, or the lease named NAME). Nothing held is not an error]:NAME:_default' \
+'--api=[Address of the gpuq control API (default\: \$GPUQ_API, else 127.0.0.1\:9390)]:HOST:PORT:_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+'::lease -- Lease id (from `gpuq status`) or name:_default' \
+&& ret=0
+;;
+(procs)
+_arguments "${_arguments_options[@]}" : \
+'--api=[Address of the gpuq control API (default\: \$GPUQ_API, else 127.0.0.1\:9390)]:HOST:PORT:_default' \
+'--json[Print JSON]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(why)
+_arguments "${_arguments_options[@]}" : \
+'--api=[Address of the gpuq control API (default\: \$GPUQ_API, else 127.0.0.1\:9390)]:HOST:PORT:_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+':who -- Lease id, name or class:_default' \
+&& ret=0
+;;
+(reload)
+_arguments "${_arguments_options[@]}" : \
 '--api=[Address of the gpuq control API (default\: \$GPUQ_API, else 127.0.0.1\:9390)]:HOST:PORT:_default' \
 '-h[Print help]' \
 '--help[Print help]' \
@@ -202,6 +239,22 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(release)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(procs)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(why)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(reload)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (desktop)
 _arguments "${_arguments_options[@]}" : \
 ":: :_gpuq__help__desktop_commands" \
@@ -255,6 +308,10 @@ _gpuq_commands() {
 'status:Show the arbiter state, leases and queue' \
 'run:Run a command under a GPU lease' \
 'hold:Hold a lease until Ctrl-C' \
+'release:End someone'\''s lease (by lease id, or by name when only one lease has it), or drop a queued job by name. Its \`gpuq run\` asks the job to stop' \
+'procs:List the processes using VRAM on each card and the lease each belongs to, so GPU use without a lease shows up. Scans once, when asked' \
+'why:Explain a lease or queued job\: what it holds or waits for, and why' \
+'reload:Re-read the config and apply classes and scheduling settings without a restart (the same as SIGHUP). Says which changes need a restart' \
 'desktop:Show or change what gpuq does with the desktop (\[desktop\] in the config)' \
 'scan-drm:Print the processes that hold a card as JSON (run by the daemon through \`elevate\`)' \
 'help:Print this message or the help of the given subcommand(s)' \
@@ -334,6 +391,10 @@ _gpuq__help_commands() {
 'status:Show the arbiter state, leases and queue' \
 'run:Run a command under a GPU lease' \
 'hold:Hold a lease until Ctrl-C' \
+'release:End someone'\''s lease (by lease id, or by name when only one lease has it), or drop a queued job by name. Its \`gpuq run\` asks the job to stop' \
+'procs:List the processes using VRAM on each card and the lease each belongs to, so GPU use without a lease shows up. Scans once, when asked' \
+'why:Explain a lease or queued job\: what it holds or waits for, and why' \
+'reload:Re-read the config and apply classes and scheduling settings without a restart (the same as SIGHUP). Says which changes need a restart' \
 'desktop:Show or change what gpuq does with the desktop (\[desktop\] in the config)' \
 'scan-drm:Print the processes that hold a card as JSON (run by the daemon through \`elevate\`)' \
 'help:Print this message or the help of the given subcommand(s)' \
@@ -384,6 +445,21 @@ _gpuq__help__hold_commands() {
     local commands; commands=()
     _describe -t commands 'gpuq help hold commands' commands "$@"
 }
+(( $+functions[_gpuq__help__procs_commands] )) ||
+_gpuq__help__procs_commands() {
+    local commands; commands=()
+    _describe -t commands 'gpuq help procs commands' commands "$@"
+}
+(( $+functions[_gpuq__help__release_commands] )) ||
+_gpuq__help__release_commands() {
+    local commands; commands=()
+    _describe -t commands 'gpuq help release commands' commands "$@"
+}
+(( $+functions[_gpuq__help__reload_commands] )) ||
+_gpuq__help__reload_commands() {
+    local commands; commands=()
+    _describe -t commands 'gpuq help reload commands' commands "$@"
+}
 (( $+functions[_gpuq__help__run_commands] )) ||
 _gpuq__help__run_commands() {
     local commands; commands=()
@@ -399,10 +475,30 @@ _gpuq__help__status_commands() {
     local commands; commands=()
     _describe -t commands 'gpuq help status commands' commands "$@"
 }
+(( $+functions[_gpuq__help__why_commands] )) ||
+_gpuq__help__why_commands() {
+    local commands; commands=()
+    _describe -t commands 'gpuq help why commands' commands "$@"
+}
 (( $+functions[_gpuq__hold_commands] )) ||
 _gpuq__hold_commands() {
     local commands; commands=()
     _describe -t commands 'gpuq hold commands' commands "$@"
+}
+(( $+functions[_gpuq__procs_commands] )) ||
+_gpuq__procs_commands() {
+    local commands; commands=()
+    _describe -t commands 'gpuq procs commands' commands "$@"
+}
+(( $+functions[_gpuq__release_commands] )) ||
+_gpuq__release_commands() {
+    local commands; commands=()
+    _describe -t commands 'gpuq release commands' commands "$@"
+}
+(( $+functions[_gpuq__reload_commands] )) ||
+_gpuq__reload_commands() {
+    local commands; commands=()
+    _describe -t commands 'gpuq reload commands' commands "$@"
 }
 (( $+functions[_gpuq__run_commands] )) ||
 _gpuq__run_commands() {
@@ -418,6 +514,11 @@ _gpuq__scan-drm_commands() {
 _gpuq__status_commands() {
     local commands; commands=()
     _describe -t commands 'gpuq status commands' commands "$@"
+}
+(( $+functions[_gpuq__why_commands] )) ||
+_gpuq__why_commands() {
+    local commands; commands=()
+    _describe -t commands 'gpuq why commands' commands "$@"
 }
 
 if [ "$funcstack[1]" = "_gpuq" ]; then

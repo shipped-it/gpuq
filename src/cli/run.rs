@@ -582,7 +582,10 @@ async fn hold_daemon_side(addr: &str, a: HoldArgs) -> ExitCode {
     if let Some(pid) = child.id() {
         body["pid"] = json!(pid);
         match post_hold(addr, &body).await {
-            Ok(text) => say(&format!("{text}, for as long as {} (pid {pid}) runs", a.cmd[0])),
+            Ok(text) => say(&format!(
+                "{text}, for as long as {} (pid {pid}) runs",
+                a.cmd[0]
+            )),
             Err(_) => say("running the command without a GPU lease"),
         }
     }
@@ -606,7 +609,10 @@ async fn hold_daemon_side(addr: &str, a: HoldArgs) -> ExitCode {
         }
     };
     match status {
-        Ok(st) => match (st.code(), std::os::unix::process::ExitStatusExt::signal(&st)) {
+        Ok(st) => match (
+            st.code(),
+            std::os::unix::process::ExitStatusExt::signal(&st),
+        ) {
             (Some(c), _) => ExitCode::from(c as u8),
             (None, Some(sig)) => ExitCode::from(128u8.saturating_add(sig as u8)),
             _ => ExitCode::FAILURE,
@@ -628,7 +634,11 @@ async fn post_hold(addr: &str, body: &Value) -> Result<String, ExitCode> {
                 h["class"].as_str().unwrap_or("?"),
                 h["owner"].as_str().unwrap_or("?")
             );
-            let again = if v["new"] == json!(false) { " (already held)" } else { "" };
+            let again = if v["new"] == json!(false) {
+                " (already held)"
+            } else {
+                ""
+            };
             Ok(match v["state"].as_str() {
                 Some("granted") => format!(
                     "{what} holds the GPU{again} (lease {})",
@@ -636,7 +646,10 @@ async fn post_hold(addr: &str, body: &Value) -> Result<String, ExitCode> {
                 ),
                 _ => format!(
                     "{what} is queued{again}: {}",
-                    v["why"].as_str().filter(|w| !w.is_empty()).unwrap_or("waiting")
+                    v["why"]
+                        .as_str()
+                        .filter(|w| !w.is_empty())
+                        .unwrap_or("waiting")
                 ),
             })
         }
