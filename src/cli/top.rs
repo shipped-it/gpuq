@@ -5,6 +5,7 @@
 //!
 //! The screen is drawn from the `/status` JSON alone, polled every `--interval`. Keys turn
 //! into the same requests the other client commands send.
+use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -516,11 +517,12 @@ impl App {
         ])
         .areas(area);
         self.draw_header(f, indent(head), st);
-        draw_cards(f, indent(cards_a), st);
-        self.draw_section(f, leases, Pane::Leases, st, Vec::new());
-        self.draw_section(f, queue, Pane::Queue, st, overdue);
+        let colors = lease_colors(st);
+        draw_cards(f, indent(cards_a), st, &colors);
+        self.draw_section(f, leases, Pane::Leases, st, &colors, Vec::new());
+        self.draw_section(f, queue, Pane::Queue, st, &colors, overdue);
         if !holds.is_empty() {
-            self.draw_section(f, holds_a, Pane::Holds, st, Vec::new());
+            self.draw_section(f, holds_a, Pane::Holds, st, &colors, Vec::new());
         }
         draw_history(f, recent, st);
         self.draw_footer(f, foot);
@@ -580,7 +582,15 @@ impl App {
     }
 
     /// A heading, the table (or "none"), extra lines, and a blank line below.
-    fn draw_section(&self, f: &mut Frame, area: Rect, pane: Pane, st: &Value, extra: Vec<Line>) {
+    fn draw_section(
+        &self,
+        f: &mut Frame,
+        area: Rect,
+        pane: Pane,
+        st: &Value,
+        colors: &HashMap<&str, Color>,
+        extra: Vec<Line>,
+    ) {
         let rows = arr(st, pane.key());
         let focused = pane == self.pane;
         let title = match pane {
@@ -621,8 +631,11 @@ impl App {
         };
         let (header, widths, body): (Vec<&str>, Vec<Constraint>, Vec<Row>) = match pane {
             Pane::Leases => (
-                vec!["CLASS", "NAME", "VRAM", "AGE", "CARD", "LEASE", "PID", ""],
                 vec![
+                    "", "CLASS", "NAME", "VRAM", "AGE", "CARD", "LEASE", "PID", "",
+                ],
+                vec![
+                    Constraint::Length(1),
                     Constraint::Length(12),
                     Constraint::Length(24),
                     Constraint::Length(10),
@@ -632,7 +645,9 @@ impl App {
                     Constraint::Length(9),
                     Constraint::Length(16),
                 ],
-                rows.iter().map(lease_row).collect(),
+                rows.iter()
+                    .map(|l| lease_row(l, colors.get(s(l, "id")).copied()))
+                    .collect(),
             ),
             Pane::Queue => (
                 vec!["CLASS", "NAME", "VRAM", "WAITED", "CARD", "WHY"],
@@ -788,7 +803,10 @@ r, del        end the selected lease, drop the queued job, or release the hold
 h             hold the card until released (CLASS [VRAM] [OWNER])
 p             processes with VRAM on each card, and their leases
 R             reload the config
-?             this help";
+?             this help
+
+VRAM bar: one color per lease (its ■ in LEASES), gray for other use
+(LLM, desktop, processes without a lease), ░ free.";
 
 /// The keys listed in the footer.
 const KEYS: [(&str, &str); 9] = [
@@ -834,9 +852,40 @@ fn lease_mib(vram: &str, total: u64) -> u64 {
         .unwrap_or(0)
 }
 
-/// `gpu0  ███▒▒░░░  5123 / 24560 MiB  21%   leased 12288 MiB   jobs, llm, amd:0000:03:00.0`.
-/// The text sits beside the bar, never on it.
-fn draw_cards(f: &mut Frame, area: Rect, st: &Value) {
+/// Lease colors: blue, orange, orchid, teal, purple. Neighbors differ most, since a taken
+/// color passes to the next one. None is green, yellow or red, which say how full a card is.
+const LEASE_COLORS: [Color; 5] = [
+    Color::Indexed(39),
+    Color::Indexed(215),
+    Color::Indexed(170),
+    Color::Indexed(43),
+    Color::Indexed(141),
+];
+
+/// A color per lease: the one its id hashes to, or the next one no other lease has, so a
+/// lease keeps its color while others come and go.
+fn lease_colors(st: &Value) -> HashMap<&str, Color> {
+    let mut taken = [false; LEASE_COLORS.len()];
+    let mut out = HashMap::new();
+    for l in arr(st, "leases") {
+        let id = s(l, "id");
+        let start = id.bytes().fold(0usize, |h, b| {
+            h.wrapping_mul(31).wrapping_add(usize::from(b))
+        }) % LEASE_COLORS.len();
+        let k = (0..LEASE_COLORS.len())
+            .map(|i| (start + i) % LEASE_COLORS.len())
+            .find(|&k| !taken[k])
+            .unwrap_or(start);
+        taken[k] = true;
+        out.insert(id, LEASE_COLORS[k]);
+    }
+    out
+}
+
+/// `gpu0  ██████░░░░░  5123 / 24560 MiB  21%   leased 12288 MiB   jobs, amd:0000:03:00.0`.
+/// The bar has each lease's declared VRAM in its color, then other use in gray. The text
+/// sits beside the bar, never on it.
+fn draw_cards(f: &mut Frame, area: Rect, st: &Value, colors: &HashMap<&str, Color>) {
     let cards = arr(st, "cards");
     let rows = Layout::vertical(vec![Constraint::Length(1); cards.len().max(1)]).split(area);
     for (c, row) in cards.iter().zip(rows.iter()) {
@@ -863,11 +912,18 @@ fn draw_cards(f: &mut Frame, area: Rect, st: &Value) {
             continue;
         };
         let (used, total) = (n(v, "used_mib"), n(v, "total_mib"));
-        let leased: u64 = arr(st, "leases")
+        let mut parts: Vec<(u64, Color)> = arr(st, "leases")
             .iter()
             .filter(|l| arr(l, "cards").iter().any(|x| x.as_str() == Some(name)))
-            .map(|l| lease_mib(s(l, "vram"), total))
-            .sum();
+            .map(|l| {
+                (
+                    lease_mib(s(l, "vram"), total),
+                    colors.get(s(l, "id")).copied().unwrap_or(Color::Gray),
+                )
+            })
+            .collect();
+        let leased: u64 = parts.iter().map(|p| p.0).sum();
+        parts.push((used.saturating_sub(leased), Color::Gray));
         let ratio = if total == 0 {
             0.0
         } else {
@@ -888,49 +944,34 @@ fn draw_cards(f: &mut Frame, area: Rect, st: &Value) {
         let bar_w = usize::from(row.width).saturating_sub(fixed).min(40);
         let mut line = vec![head];
         if bar_w >= 10 {
-            line.extend(bar(bar_w, used, leased, total, color));
+            line.extend(bar(bar_w, total, &parts));
         }
         line.extend(tail);
         f.render_widget(Paragraph::new(Line::from(line)), *row);
     }
 }
 
-/// `width` cells: `█` VRAM in use, `▒` leased but not in use yet, `░` free.
-fn bar(width: usize, used: u64, leased: u64, total: u64, color: Color) -> Vec<Span<'static>> {
-    let mut spans: Vec<Span> = Vec::new();
-    let mut run = (' ', 0usize);
-    let flush = |spans: &mut Vec<Span<'static>>, (ch, len): (char, usize)| {
-        if len == 0 {
-            return;
-        }
-        let text: String = std::iter::repeat(ch).take(len).collect();
-        spans.push(match ch {
-            '█' => Span::from(text).fg(color),
-            '▒' => Span::from(text).fg(color).dim(),
-            _ => Span::from(text).dark_gray(),
-        });
-    };
-    for i in 0..width {
-        let at = (i as f64 + 0.5) / width as f64 * total.max(1) as f64;
-        let ch = if at < used as f64 {
-            '█'
-        } else if at < leased as f64 {
-            '▒'
-        } else {
-            '░'
-        };
-        if ch == run.0 {
-            run.1 += 1;
-        } else {
-            flush(&mut spans, run);
-            run = (ch, 1);
+/// `width` cells for `total` MiB: each `(MiB, color)` part in turn as `█` (at least one cell
+/// when not empty, so a small lease still shows), the rest `░`.
+fn bar(width: usize, total: u64, parts: &[(u64, Color)]) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let (mut sum, mut prev) = (0u64, 0usize);
+    for &(mib, color) in parts.iter().filter(|p| p.0 > 0) {
+        sum += mib;
+        let end = (sum.min(total) as f64 / total.max(1) as f64 * width as f64).round() as usize;
+        let end = end.max(prev + 1).min(width);
+        if end > prev {
+            spans.push(Span::from("█".repeat(end - prev)).fg(color));
+            prev = end;
         }
     }
-    flush(&mut spans, run);
+    if prev < width {
+        spans.push(Span::from("░".repeat(width - prev)).dark_gray());
+    }
     spans
 }
 
-fn lease_row(l: &Value) -> Row<'static> {
+fn lease_row(l: &Value, color: Option<Color>) -> Row<'static> {
     let note = if l.get("yield_requested").and_then(Value::as_bool) == Some(true) {
         Cell::from("asked to yield").yellow()
     } else if l.get("yieldable").and_then(Value::as_bool) == Some(true) {
@@ -943,6 +984,7 @@ fn lease_row(l: &Value) -> Row<'static> {
         .and_then(Value::as_u64)
         .map_or("-".to_owned(), |p| p.to_string());
     Row::new(vec![
+        Cell::from("■").fg(color.unwrap_or(Color::Gray)),
         Cell::from(s(l, "class").to_owned()),
         Cell::from(s(l, "name").to_owned()).bold(),
         Cell::from(s(l, "vram").to_owned()),
@@ -1153,31 +1195,72 @@ mod tests {
         assert!(out.contains("L1-2"), "last status stays on screen: {out}");
     }
 
+    /// The cells of screen line `y`, and its text.
+    fn line_of(buf: &ratatui::buffer::Buffer, y: usize) -> (Vec<ratatui::buffer::Cell>, String) {
+        let w = usize::from(buf.area.width);
+        let row = buf.content[w * y..w * (y + 1)].to_vec();
+        let text = row.iter().map(|c| c.symbol()).collect();
+        (row, text)
+    }
+
     #[test]
     fn card_text_is_not_drawn_over_the_bar() {
-        let (w, h) = (140, 40);
-        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-        let mut st = status();
-        st["cards"][0]["vram"]["used_mib"] = json!(10000);
-        let mut a = App::new("127.0.0.1:9390");
-        a.update(Ok(st));
-        t.draw(|f| a.draw(f)).unwrap();
-        let buf = t.backend().buffer();
+        let mut t = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        t.draw(|f| app().draw(f)).unwrap();
         // The card is the fourth line (header, blank line): name, bar, then the numbers on
         // the default background.
-        let row: Vec<_> = buf.content[usize::from(w) * 3..usize::from(w) * 4].to_vec();
-        let text: String = row.iter().map(|c| c.symbol()).collect();
-        let start = text.find("10000 / 24560").expect(&text);
+        let (row, text) = line_of(t.backend().buffer(), 3);
+        let start = text.find("20000 / 24560").expect(&text);
         let start = text[..start].chars().count();
         assert!(
-            row[start..start + 11].iter().all(|c| c.bg == Color::Reset),
+            row[start..start + 13].iter().all(|c| c.bg == Color::Reset),
             "{text}"
         );
-        // 10000 of 24560 used, 20480 leased: a used part, a leased part, a free part.
-        assert!(
-            text.contains('█') && text.contains('▒') && text.contains('░'),
-            "{text}"
-        );
+    }
+
+    #[test]
+    fn each_lease_has_its_color_in_the_bar_and_its_row() {
+        let mut st = status();
+        // 23000 used, 20480 of it declared by the two leases: 2520 MiB of other use.
+        st["cards"][0]["vram"]["used_mib"] = json!(23000);
+        let colors: HashMap<String, Color> = lease_colors(&st)
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect();
+        let (c1, c2) = (colors["L1-1"], colors["L1-2"]);
+        assert_ne!(c1, c2);
+        let mut a = App::new("127.0.0.1:9390");
+        a.update(Ok(st));
+        let mut t = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        t.draw(|f| a.draw(f)).unwrap();
+        let buf = t.backend().buffer();
+        let (bar, text) = line_of(buf, 3);
+        let bar_colors: Vec<Color> = bar
+            .iter()
+            .filter(|c| c.symbol() == "█")
+            .map(|c| c.fg)
+            .collect();
+        for c in [c1, c2, Color::Gray] {
+            assert!(bar_colors.contains(&c), "{c:?} missing from {text}");
+        }
+        assert!(text.contains('░'), "{text}");
+        // Each lease row starts with a ■ in the same color as its part of the bar.
+        for (name, color) in [("gpu-tts", c1), ("promo", c2)] {
+            let y = (0..40)
+                .find(|&y| line_of(buf, y).1.contains(name))
+                .expect(name);
+            let (row, text) = line_of(buf, y);
+            let mark = row.iter().find(|c| c.symbol() == "■").expect(&text);
+            assert_eq!(mark.fg, color, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_small_lease_still_shows_in_the_bar() {
+        let spans = bar(40, 24560, &[(100, Color::Cyan), (0, Color::Gray)]);
+        assert_eq!(spans[0].content, "█");
+        assert_eq!(spans[0].style.fg, Some(Color::Cyan));
+        assert_eq!(spans[1].content.chars().count(), 39);
     }
 
     #[test]
