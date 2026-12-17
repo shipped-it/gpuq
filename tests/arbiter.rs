@@ -252,7 +252,13 @@ async fn unload_timeout_stays_in_llm_and_backs_off() {
         .collect();
     assert_eq!(fails.len(), 1);
     assert!(fails[0].msg.contains("still loaded"), "{}", fails[0].msg);
-    sleep(secs(10.0)).await; // still inside the 15 s back-off
+    sleep(secs(1.0)).await;
+    let why = &rig.status().await.queue[0].why;
+    assert!(
+        why.contains("unload failed") && why.contains("retrying"),
+        "{why}"
+    );
+    sleep(secs(9.0)).await; // still inside the 15 s back-off
     assert_eq!(rig.card.count("unload"), 1);
     assert!(!acq.is_finished());
     sleep(secs(5.5)).await; // past the back-off: retries, still refuses
