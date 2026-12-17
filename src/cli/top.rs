@@ -13,7 +13,7 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, Ke
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Cell, Clear, Gauge, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 use serde_json::{json, Value};
 
@@ -237,8 +237,8 @@ struct App {
     st: Option<Value>,
     /// Why the last read failed.
     err: Option<String>,
-    /// When the last read succeeded.
-    at: Option<Instant>,
+    /// When the last read succeeded, as Unix time.
+    at: Option<u64>,
     pane: Pane,
     sel: [usize; 3],
     popup: Option<Popup>,
@@ -269,7 +269,7 @@ impl App {
                 }
                 self.st = Some(st);
                 self.err = None;
-                self.at = Some(Instant::now());
+                self.at = Some(unix_now());
             }
             Err(e) => self.err = Some(e),
         }
@@ -476,12 +476,18 @@ impl App {
         let Some(st) = &self.st else {
             let [head, foot] =
                 Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
-            let msg = self.err.as_deref().unwrap_or("connecting");
+            let msg = match &self.err {
+                Some(e) => Line::from(vec!["✖ ".red().bold(), e.clone().red()]),
+                None => Line::from("◷ connecting".yellow()),
+            };
             f.render_widget(
                 Paragraph::new(vec![
-                    Line::from(format!("gpuq top   {}", self.addr).bold()),
-                    Line::from(msg.to_owned().red()),
-                    Line::from("Retrying every interval; q quits.".dim()),
+                    Line::from(vec![
+                        "gpuq top".bold(),
+                        Span::from(format!("  {}", self.addr)).dark_gray(),
+                    ]),
+                    msg,
+                    Line::from("Retrying every interval; q quits.".dark_gray()),
                 ]),
                 head,
             );
@@ -526,43 +532,82 @@ impl App {
     }
 
     fn draw_header(&self, f: &mut Frame, area: Rect, st: &Value) {
-        let models = st
+        let at = self.at.map_or_else(String::new, clock);
+        let mut first = match &self.err {
+            Some(_) => vec![
+                "✖ stale".red().bold(),
+                Span::from(format!(" since {at}")).red(),
+            ],
+            None => vec![
+                "● live".green().bold(),
+                Span::from(format!(" {at}")).green(),
+            ],
+        };
+        let (icon, color) = phase_look(s(st, "state"));
+        first.extend([
+            SEP.dark_gray(),
+            Span::from(format!("gpuq {}", s(st, "version"))).bold(),
+            Span::from(format!("  {}", self.addr)).dark_gray(),
+            SEP.dark_gray(),
+            Span::from(format!("{icon} {}", s(st, "state")))
+                .fg(color)
+                .bold(),
+            SEP.dark_gray(),
+            "◆ LLM ".magenta(),
+            Span::from(format!("{} in flight", n(st, "inflight_llm"))),
+            " · ".dark_gray(),
+            Span::from(format!("idle {}", age(n(st, "llm_idle_s")))),
+        ]);
+        let mut second: Vec<Span> = Vec::new();
+        if let Some(e) = &self.err {
+            second.extend([e.clone().red(), SEP.dark_gray()]);
+        }
+        if let Some(models) = st
             .get("backend")
             .and_then(|b| b.get("models"))
             .and_then(Value::as_array)
-            .map(|m| {
-                if m.is_empty() {
-                    "empty".to_owned()
-                } else {
-                    m.iter().map(model_line).collect::<Vec<_>>().join(", ")
+        {
+            second.push("▣ backend ".cyan());
+            if models.is_empty() {
+                second.push("empty".dark_gray());
+            }
+            for (i, m) in models.iter().enumerate() {
+                if i > 0 {
+                    second.push(", ".dark_gray());
                 }
-            });
-        let mut first = vec![
-            Span::from(format!("gpuq {}", s(st, "version"))).bold(),
-            Span::from(format!("  {}   ", self.addr)).dim(),
-            Span::from("state "),
-            Span::from(s(st, "state").to_owned()).bold().cyan(),
-            Span::from(format!(
-                "   LLM in flight {}, idle {}",
-                n(st, "inflight_llm"),
-                age(n(st, "llm_idle_s"))
-            )),
-        ];
-        if let Some(m) = models {
-            first.push(Span::from(format!("   backend {m}")));
+                let color = match m.get("state").and_then(Value::as_str) {
+                    Some("ready" | "loaded" | "running") => Color::Green,
+                    Some("loading" | "starting" | "unloading") => Color::Yellow,
+                    Some("failed" | "error") => Color::Red,
+                    _ => Color::Reset,
+                };
+                second.push(Span::from(model_line(m)).fg(color));
+            }
         }
-        let mut second: Vec<Span> = Vec::new();
-        if let Some(e) = &self.err {
-            second.push(Span::from(format!("stale: {e}")).red().bold());
-        } else if let Some(at) = self.at {
-            second
-                .push(Span::from(format!("updated {:.1}s ago", at.elapsed().as_secs_f64())).dim());
+        if let Some(e) = st
+            .get("backend")
+            .and_then(|b| b.get("error"))
+            .and_then(Value::as_str)
+        {
+            second.push(Span::from(format!(" {e}")).red());
         }
         if let Some(im) = st.get("immich").filter(|v| v.is_object()) {
-            second.push(Span::from(format!("   immich {}", immich_line(im))));
+            let color = if s(im, "state") == "idle" {
+                Color::Green
+            } else {
+                Color::Yellow
+            };
+            second.extend([
+                SEP.dark_gray(),
+                "◎ immich ".blue(),
+                Span::from(immich_line(im)).fg(color),
+            ]);
         }
         if let Some(h) = st.get("model_hold").filter(|v| v.is_object()) {
-            second.push(Span::from(format!("   holding {}", hold_line(h))).yellow());
+            second.extend([
+                SEP.dark_gray(),
+                Span::from(format!("⚑ holding {}", hold_line(h))).yellow(),
+            ]);
         }
         f.render_widget(
             Paragraph::new(vec![Line::from(first), Line::from(second)]),
@@ -578,25 +623,25 @@ impl App {
                 vec!["ID", "CLASS", "NAME", "CARD", "VRAM", "AGE", "PID", ""],
                 vec![
                     Constraint::Length(12),
-                    Constraint::Length(12),
+                    Constraint::Length(14),
                     Constraint::Min(14),
                     Constraint::Length(if many { 10 } else { 0 }),
                     Constraint::Length(9),
                     Constraint::Length(7),
                     Constraint::Length(8),
-                    Constraint::Length(15),
+                    Constraint::Length(17),
                 ],
                 rows.iter().map(lease_row).collect(),
             ),
             Pane::Queue => (
                 vec!["KIND", "CLASS", "NAME", "CARD", "VRAM", "WAIT", "WHY"],
                 vec![
-                    Constraint::Length(4),
-                    Constraint::Length(12),
+                    Constraint::Length(5),
+                    Constraint::Length(14),
                     Constraint::Length(18),
                     Constraint::Length(if many { 10 } else { 0 }),
                     Constraint::Length(9),
-                    Constraint::Length(9),
+                    Constraint::Length(12),
                     Constraint::Min(20),
                 ],
                 rows.iter().map(queue_row).collect(),
@@ -605,8 +650,8 @@ impl App {
                 vec!["OWNER", "CLASS", "STATE", "VRAM", "LIVES", "SINCE"],
                 vec![
                     Constraint::Length(16),
-                    Constraint::Length(12),
-                    Constraint::Length(20),
+                    Constraint::Length(14),
+                    Constraint::Length(22),
                     Constraint::Length(9),
                     Constraint::Min(20),
                     Constraint::Length(9),
@@ -615,28 +660,32 @@ impl App {
             ),
         };
         let focused = pane == self.pane;
-        let name = match pane {
-            Pane::Leases => "Leases",
-            Pane::Queue => "Queue",
-            Pane::Holds => "Holds",
+        let (icon, name) = match pane {
+            Pane::Leases => ("■", "Leases"),
+            Pane::Queue => ("◷", "Queue"),
+            Pane::Holds => ("⚑", "Holds"),
         };
-        let title = format!(" {name} ({}) ", rows.len());
         let block = if focused {
             Block::bordered()
-                .title(title.bold())
+                .title(Line::from(vec![
+                    " ▶ ".cyan().bold(),
+                    Span::from(format!("{icon} {name} ")).cyan().bold(),
+                    Span::from(format!("{} ", rows.len())).yellow().bold(),
+                ]))
                 .border_style(Style::new().cyan())
         } else {
             Block::bordered()
-                .title(title)
-                .border_style(Style::new().dim())
+                .title(Line::from(vec![
+                    Span::from(format!(" {icon} {name} ")).gray(),
+                    Span::from(format!("{} ", rows.len())).dark_gray(),
+                ]))
+                .border_style(Style::new().dark_gray())
         };
         let table = Table::new(body, widths)
-            .header(
-                Row::new(header).style(Style::new().add_modifier(Modifier::BOLD | Modifier::DIM)),
-            )
+            .header(Row::new(header).style(HEADER))
             .block(block)
             .row_highlight_style(if focused {
-                Style::new().reversed()
+                Style::new().bg(Color::Indexed(237)).bold()
             } else {
                 Style::new()
             });
@@ -649,11 +698,17 @@ impl App {
 
     fn draw_footer(&self, f: &mut Frame, area: Rect) {
         let line = match &self.note {
-            Some((m, true)) => Line::from(m.clone().red().bold()),
-            Some((m, false)) => Line::from(m.clone().green()),
+            Some((m, true)) => Line::from(vec!["✖ ".red().bold(), m.clone().red().bold()]),
+            Some((m, false)) => Line::from(vec!["✔ ".green().bold(), m.clone().green()]),
             None => Line::from(
-                "q quit  ⇥ pane  ↑↓ select  w why  r release  h hold  p procs  R reload  ? help"
-                    .dim(),
+                KEYS.iter()
+                    .flat_map(|(k, what)| {
+                        [
+                            Span::from(format!(" {k} ")).black().on_cyan().bold(),
+                            Span::from(format!(" {what}  ")).gray(),
+                        ]
+                    })
+                    .collect::<Vec<_>>(),
             ),
         };
         f.render_widget(Paragraph::new(line), area);
@@ -758,6 +813,64 @@ p             processes with VRAM on each card, and their leases
 R             reload the config
 ?             this help";
 
+/// Between the parts of the header lines.
+const SEP: &str = "  │  ";
+/// The keys listed in the footer.
+const KEYS: [(&str, &str); 9] = [
+    ("q", "quit"),
+    ("⇥", "pane"),
+    ("↑↓", "select"),
+    ("w", "why"),
+    ("r", "release"),
+    ("h", "hold"),
+    ("p", "procs"),
+    ("R", "reload"),
+    ("?", "help"),
+];
+/// Column headers.
+const HEADER: Style = Style::new()
+    .fg(Color::LightBlue)
+    .add_modifier(Modifier::BOLD);
+/// Class names get a color each, the same in every table and run.
+const CLASS_COLORS: [Color; 8] = [
+    Color::Cyan,
+    Color::Magenta,
+    Color::Yellow,
+    Color::LightBlue,
+    Color::LightGreen,
+    Color::LightRed,
+    Color::LightMagenta,
+    Color::LightCyan,
+];
+
+fn class_color(class: &str) -> Color {
+    let h = class.bytes().fold(0usize, |h, b| {
+        h.wrapping_mul(31).wrapping_add(usize::from(b))
+    });
+    CLASS_COLORS[h % CLASS_COLORS.len()]
+}
+
+fn class_cell(class: &str) -> Cell<'static> {
+    Cell::from(format!("● {class}")).fg(class_color(class))
+}
+
+/// The icon and color of an arbiter state.
+fn phase_look(state: &str) -> (&'static str, Color) {
+    match state {
+        "llm" => ("◆", Color::Magenta),
+        "jobs" => ("■", Color::LightBlue),
+        "unloading" => ("▼", Color::Yellow),
+        "restoring" => ("▲", Color::Cyan),
+        _ => ("●", Color::Gray),
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// `8192MiB` -> 8192; `all` -> the card's total.
 fn lease_mib(vram: &str, total: u64) -> u64 {
     if vram == "all" {
@@ -768,26 +881,28 @@ fn lease_mib(vram: &str, total: u64) -> u64 {
         .unwrap_or(0)
 }
 
+/// One line per card: name, state, a bar of used (and leased but unused) VRAM, the numbers.
+/// The text never sits on the bar, so it stays readable whatever the colors.
 fn draw_cards(f: &mut Frame, area: Rect, st: &Value) {
     let cards = arr(st, "cards");
     let rows = Layout::vertical(vec![Constraint::Length(1); cards.len().max(1)]).split(area);
     for (c, row) in cards.iter().zip(rows.iter()) {
         let name = s(c, "name");
-        let llm = if c.get("llm").and_then(Value::as_bool) == Some(true) {
-            " llm"
-        } else {
-            ""
-        };
-        let head = format!("{name} {} {}{llm}", s(c, "device"), s(c, "state"));
+        let (icon, pcolor) = phase_look(s(c, "state"));
+        let mut head = vec![
+            "▣ ".cyan(),
+            Span::from(name.to_owned()).bold(),
+            Span::from(format!(" {} ", s(c, "device"))).dark_gray(),
+            Span::from(format!("{icon} {}", s(c, "state"))).fg(pcolor),
+        ];
+        if c.get("llm").and_then(Value::as_bool) == Some(true) {
+            head.push(" ◆ llm".magenta());
+        }
+        head.push(Span::from("  "));
         let Some(v) = c.get("vram").filter(|v| v.is_object()) else {
             let e = c.get("vram_error").and_then(Value::as_str).unwrap_or("?");
-            f.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::from(head),
-                    Span::from(format!("  VRAM unreadable: {e}")).red(),
-                ])),
-                *row,
-            );
+            head.push(Span::from(format!("✖ VRAM unreadable: {e}")).red());
+            f.render_widget(Paragraph::new(Line::from(head)), *row);
             continue;
         };
         let (used, total) = (n(v, "used_mib"), n(v, "total_mib"));
@@ -806,39 +921,80 @@ fn draw_cards(f: &mut Frame, area: Rect, st: &Value) {
             r if r >= 0.7 => Color::Yellow,
             _ => Color::Green,
         };
-        f.render_widget(
-            Gauge::default()
-                .ratio(ratio)
-                .gauge_style(Style::new().fg(color).bg(Color::DarkGray))
-                .label(format!(
-                    "{head}   {used}/{total} MiB ({:.0}%)   leased {leased} MiB",
-                    ratio * 100.0
-                )),
-            *row,
-        );
+        let tail = vec![
+            Span::from(format!("  {used}/{total} MiB "))
+                .fg(color)
+                .bold(),
+            Span::from(format!("{:.0}%", ratio * 100.0)).fg(color),
+            "   ▒ ".blue(),
+            Span::from(format!("leased {leased} MiB")).light_blue(),
+        ];
+        let fixed = Line::from(head.clone()).width() + Line::from(tail.clone()).width();
+        let bar_w = usize::from(row.width).saturating_sub(fixed).min(60);
+        let mut line = head;
+        if bar_w >= 10 {
+            line.extend(bar(bar_w, used, leased, total, color));
+        }
+        line.extend(tail);
+        f.render_widget(Paragraph::new(Line::from(line)), *row);
     }
+}
+
+/// `width` cells: `█` for VRAM in use, `▒` for VRAM leased but not in use yet, `░` free.
+fn bar(width: usize, used: u64, leased: u64, total: u64, color: Color) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span> = Vec::new();
+    let mut run = (' ', 0usize);
+    let flush = |spans: &mut Vec<Span<'static>>, (ch, len): (char, usize)| {
+        if len == 0 {
+            return;
+        }
+        let text: String = std::iter::repeat(ch).take(len).collect();
+        spans.push(match ch {
+            '█' => Span::from(text).fg(color),
+            '▒' => Span::from(text).blue(),
+            _ => Span::from(text).dark_gray(),
+        });
+    };
+    for i in 0..width {
+        let at = (i as f64 + 0.5) / width as f64 * total.max(1) as f64;
+        let ch = if at < used as f64 {
+            '█'
+        } else if at < leased as f64 {
+            '▒'
+        } else {
+            '░'
+        };
+        if ch == run.0 {
+            run.1 += 1;
+        } else {
+            flush(&mut spans, run);
+            run = (ch, 1);
+        }
+    }
+    flush(&mut spans, run);
+    spans
 }
 
 fn lease_row(l: &Value) -> Row<'static> {
     let flag = if l.get("yield_requested").and_then(Value::as_bool) == Some(true) {
-        Cell::from("yield requested").yellow()
+        Cell::from("⚑ yield requested").yellow().bold()
     } else if l.get("yieldable").and_then(Value::as_bool) == Some(true) {
-        Cell::from("yieldable").dim()
+        Cell::from("↻ yieldable").green()
     } else {
-        Cell::from("")
+        Cell::from("■ not yieldable").dark_gray()
     };
     let pid = l
         .get("pid")
         .and_then(Value::as_u64)
         .map_or("-".to_owned(), |p| p.to_string());
     Row::new(vec![
-        Cell::from(s(l, "id").to_owned()),
-        Cell::from(s(l, "class").to_owned()),
-        Cell::from(s(l, "name").to_owned()),
-        Cell::from(s(l, "card").to_owned()),
-        Cell::from(s(l, "vram").to_owned()),
+        Cell::from(s(l, "id").to_owned()).dark_gray(),
+        class_cell(s(l, "class")),
+        Cell::from(s(l, "name").to_owned()).bold(),
+        Cell::from(s(l, "card").to_owned()).cyan(),
+        Cell::from(s(l, "vram").to_owned()).light_blue(),
         Cell::from(age(n(l, "age_s"))),
-        Cell::from(pid),
+        Cell::from(pid).dark_gray(),
         flag,
     ])
 }
@@ -846,47 +1002,53 @@ fn lease_row(l: &Value) -> Row<'static> {
 fn queue_row(w: &Value) -> Row<'static> {
     let overdue = w.get("overdue").and_then(Value::as_bool) == Some(true);
     let wait = if overdue {
-        Cell::from(format!("{} !", age(n(w, "wait_s"))))
+        Cell::from(format!("◷ {} !", age(n(w, "wait_s"))))
             .red()
             .bold()
     } else {
-        Cell::from(age(n(w, "wait_s")))
+        Cell::from(format!("◷ {}", age(n(w, "wait_s")))).yellow()
+    };
+    let kind = match s(w, "kind") {
+        "llm" => Cell::from("◆ llm").magenta(),
+        "job" => Cell::from("■ job").light_blue(),
+        k => Cell::from(k.to_owned()),
     };
     Row::new(vec![
-        Cell::from(s(w, "kind").to_owned()),
-        Cell::from(s(w, "class").to_owned()),
-        Cell::from(s(w, "name").to_owned()),
-        Cell::from(s(w, "card").to_owned()),
+        kind,
+        class_cell(s(w, "class")),
+        Cell::from(s(w, "name").to_owned()).bold(),
+        Cell::from(s(w, "card").to_owned()).cyan(),
         Cell::from(
             w.get("vram")
                 .and_then(Value::as_str)
                 .unwrap_or("-")
                 .to_owned(),
-        ),
+        )
+        .light_blue(),
         wait,
-        Cell::from(s(w, "why").to_owned()),
+        Cell::from(s(w, "why").to_owned()).gray().italic(),
     ])
 }
 
 fn hold_row(h: &Value) -> Row<'static> {
     let state = match h.get("lease").and_then(Value::as_str) {
-        Some(l) => Cell::from(format!("granted {l}")).green(),
-        None => Cell::from("queued").yellow(),
+        Some(l) => Cell::from(format!("✔ granted {l}")).green(),
+        None => Cell::from("◷ queued").yellow(),
     };
     let lives = match h.get("pid").and_then(Value::as_u64) {
-        Some(pid) => format!(
-            "pid {pid} {}",
+        Some(pid) => Cell::from(format!(
+            "▸ pid {pid} {}",
             h.get("cmd").and_then(Value::as_str).unwrap_or("")
-        ),
-        None => "until released".to_owned(),
+        )),
+        None => Cell::from("∞ until released").magenta(),
     };
     Row::new(vec![
-        Cell::from(s(h, "owner").to_owned()),
-        Cell::from(s(h, "class").to_owned()),
+        Cell::from(s(h, "owner").to_owned()).bold(),
+        class_cell(s(h, "class")),
         state,
-        Cell::from(s(h, "vram").to_owned()),
-        Cell::from(lives),
-        Cell::from(clock(n(h, "since"))),
+        Cell::from(s(h, "vram").to_owned()).light_blue(),
+        lives,
+        Cell::from(clock(n(h, "since"))).dark_gray(),
     ])
 }
 
@@ -896,21 +1058,21 @@ fn draw_waits(f: &mut Frame, area: Rect, ws: &serde_json::Map<String, Value>) {
         let mean = x("total_s") / n(v, "count").max(1) as f64;
         let over = n(v, "over_max_wait");
         let over = if over > 0 {
-            Cell::from(over.to_string()).red()
+            Cell::from(format!("✖ {over}")).red().bold()
         } else {
-            Cell::from("0").dim()
+            Cell::from("✔ 0").green()
         };
         Row::new(vec![
-            Cell::from(class.clone()),
-            Cell::from(n(v, "count").to_string()),
+            class_cell(class),
+            Cell::from(n(v, "count").to_string()).light_blue(),
             Cell::from(age(mean.round() as u64)),
-            Cell::from(age(x("max_s").round() as u64)),
+            Cell::from(age(x("max_s").round() as u64)).yellow(),
             Cell::from(age(x("last_s").round() as u64)),
             over,
         ])
     });
     let widths = [
-        Constraint::Length(12),
+        Constraint::Length(14),
         Constraint::Length(7),
         Constraint::Length(8),
         Constraint::Length(8),
@@ -919,14 +1081,11 @@ fn draw_waits(f: &mut Frame, area: Rect, ws: &serde_json::Map<String, Value>) {
     ];
     f.render_widget(
         Table::new(rows, widths)
-            .header(
-                Row::new(["CLASS", "SERVED", "MEAN", "MAX", "LAST", "PAST MAX"])
-                    .style(Style::new().add_modifier(Modifier::BOLD | Modifier::DIM)),
-            )
+            .header(Row::new(["CLASS", "SERVED", "MEAN", "MAX", "LAST", "PAST MAX"]).style(HEADER))
             .block(
                 Block::bordered()
-                    .title(" Queue waits ")
-                    .border_style(Style::new().dim()),
+                    .title(" Σ Queue waits ".gray())
+                    .border_style(Style::new().dark_gray()),
             ),
         area,
     );
@@ -938,20 +1097,49 @@ fn draw_history(f: &mut Frame, area: Rect, st: &Value) {
     let lines: Vec<Line> = history[history.len().saturating_sub(fit)..]
         .iter()
         .map(|h| {
+            let msg = s(h, "msg");
+            let (icon, color) = event_look(msg);
             Line::from(vec![
-                Span::from(format!("{} ", clock(n(h, "t")))).dim(),
-                Span::from(s(h, "msg").to_owned()),
+                Span::from(format!("{} ", clock(n(h, "t")))).dark_gray(),
+                Span::from(format!("{icon} ")).fg(color).bold(),
+                Span::from(msg.to_owned()).fg(color),
             ])
         })
         .collect();
     f.render_widget(
         Paragraph::new(lines).block(
             Block::bordered()
-                .title(" Recent ")
-                .border_style(Style::new().dim()),
+                .title(" ≡ Recent ".gray())
+                .border_style(Style::new().dark_gray()),
         ),
         area,
     );
+}
+
+/// The icon and color of a history line, from its first words.
+fn event_look(msg: &str) -> (&'static str, Color) {
+    let lower = msg.to_ascii_lowercase();
+    let first = lower.split_whitespace().next().unwrap_or("");
+    if ["error", "fail", "warn", "cannot", "refused"]
+        .iter()
+        .any(|w| lower.contains(w))
+    {
+        return ("✖", Color::Red);
+    }
+    if lower.contains("max_wait") {
+        return ("◷", Color::LightRed);
+    }
+    match first {
+        "grant" | "granted" => ("✔", Color::Green),
+        "release" | "released" | "revoked" => ("↩", Color::LightBlue),
+        "queue" | "queued" => ("◷", Color::Yellow),
+        "ask" | "yield" => ("⚑", Color::Yellow),
+        "resume" | "resumed" => ("↻", Color::Cyan),
+        "hold" | "held" => ("⚑", Color::Magenta),
+        "unload" | "unloaded" | "unloading" => ("▼", Color::Magenta),
+        "load" | "loaded" | "reload" | "reloaded" | "restore" | "restored" => ("▲", Color::Magenta),
+        _ => ("·", Color::Reset),
+    }
 }
 
 /// A box `pct` percent wide and `h` rows high (at most the area's) in the middle of `area`.
@@ -1030,7 +1218,9 @@ mod tests {
     #[test]
     fn shows_cards_leases_queue_holds_and_waits() {
         let out = screen(&app());
-        assert!(out.contains("20000/24560 MiB (81%)"), "{out}");
+        assert!(out.contains("20000/24560 MiB 81%"), "{out}");
+        assert!(out.contains("● live"), "{out}");
+        assert!(out.contains("✔ grant L1-2"), "{out}");
         // Both leases are on gpu0: 8192 + 12288.
         assert!(out.contains("leased 20480 MiB"), "{out}");
         assert!(out.contains("L1-1") && out.contains("gpu-tts"), "{out}");
@@ -1049,8 +1239,31 @@ mod tests {
         let mut a = app();
         a.update(Err("gpuq did not answer within 3s".into()));
         let out = screen(&a);
-        assert!(out.contains("stale: gpuq did not answer"), "{out}");
+        assert!(out.contains("✖ stale since"), "{out}");
+        assert!(out.contains("gpuq did not answer within 3s"), "{out}");
         assert!(out.contains("L1-2"), "last status stays on screen: {out}");
+    }
+
+    #[test]
+    fn card_text_is_not_drawn_over_the_bar() {
+        let (w, h) = (140, 40);
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| app().draw(f)).unwrap();
+        let buf = t.backend().buffer();
+        // The card is the third line: name, bar, then the numbers on the default background.
+        let row: Vec<_> = buf.content[usize::from(w) * 2..usize::from(w) * 3].to_vec();
+        let text: String = row.iter().map(|c| c.symbol()).collect();
+        let start = text.find("20000/24560").expect(&text);
+        let start = text[..start].chars().count();
+        assert!(
+            row[start..start + 11].iter().all(|c| c.bg == Color::Reset),
+            "{text}"
+        );
+        // 20000 of 24560 used, 20480 leased: a used part, a leased part, a free part.
+        assert!(
+            text.contains('█') && text.contains('▒') && text.contains('░'),
+            "{text}"
+        );
     }
 
     #[test]
