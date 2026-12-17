@@ -10,8 +10,8 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::layout::{Constraint, Flex, Layout, Rect};
+use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
@@ -477,137 +477,101 @@ impl App {
             let [head, foot] =
                 Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
             let msg = match &self.err {
-                Some(e) => Line::from(vec!["✖ ".red().bold(), e.clone().red()]),
-                None => Line::from("◷ connecting".yellow()),
+                Some(e) => Line::from(e.clone().red()),
+                None => Line::from("connecting".yellow()),
             };
             f.render_widget(
                 Paragraph::new(vec![
                     Line::from(vec![
                         "gpuq top".bold(),
-                        Span::from(format!("  {}", self.addr)).dark_gray(),
+                        Span::from(format!("   {}", self.addr)).dark_gray(),
                     ]),
+                    Line::from(""),
                     msg,
-                    Line::from("Retrying every interval; q quits.".dark_gray()),
+                    Line::from("Retrying; q quits.".dark_gray()),
                 ]),
-                head,
+                indent(head),
             );
             self.draw_footer(f, foot);
             return;
         };
         let cards = arr(st, "cards");
         let holds = arr(st, "holds");
-        let table_h = |rows: usize| (rows.clamp(1, MAX_ROWS) + 3) as u16;
-        let [head, gauges, leases, queue, holds_a, bottom, foot] = Layout::vertical([
+        let overdue = overdue_lines(st);
+        let [head, _, cards_a, _, leases, queue, holds_a, recent, foot] = Layout::vertical([
             Constraint::Length(2),
+            Constraint::Length(1),
             Constraint::Length(cards.len().max(1) as u16),
-            Constraint::Length(table_h(arr(st, "leases").len())),
-            Constraint::Length(table_h(arr(st, "queue").len())),
+            Constraint::Length(1),
+            Constraint::Length(section_h(arr(st, "leases").len(), 0)),
+            Constraint::Length(section_h(arr(st, "queue").len(), overdue.len())),
             Constraint::Length(if holds.is_empty() {
                 0
             } else {
-                table_h(holds.len())
+                section_h(holds.len(), 0)
             }),
-            Constraint::Min(4),
+            // Recent events give way first on a short terminal.
+            Constraint::Min(0),
             Constraint::Length(1),
         ])
         .areas(area);
-        self.draw_header(f, head, st);
-        draw_cards(f, gauges, st);
-        self.draw_table(f, leases, Pane::Leases, st);
-        self.draw_table(f, queue, Pane::Queue, st);
+        self.draw_header(f, indent(head), st);
+        draw_cards(f, indent(cards_a), st);
+        self.draw_section(f, leases, Pane::Leases, st, Vec::new());
+        self.draw_section(f, queue, Pane::Queue, st, overdue);
         if !holds.is_empty() {
-            self.draw_table(f, holds_a, Pane::Holds, st);
+            self.draw_section(f, holds_a, Pane::Holds, st, Vec::new());
         }
-        match st.get("wait_stats").and_then(Value::as_object) {
-            Some(ws) if !ws.is_empty() => {
-                let [w, h] =
-                    Layout::horizontal([Constraint::Length(62), Constraint::Min(20)]).areas(bottom);
-                draw_waits(f, w, ws);
-                draw_history(f, h, st);
-            }
-            _ => draw_history(f, bottom, st),
-        }
+        draw_history(f, recent, st);
         self.draw_footer(f, foot);
         self.draw_popup(f, area);
     }
 
+    /// `● live 17:03:33   gpuq 0.4.1   127.0.0.1:9390   state jobs   LLM idle 6m`, then the
+    /// backend and Immich, quieter.
     fn draw_header(&self, f: &mut Frame, area: Rect, st: &Value) {
         let at = self.at.map_or_else(String::new, clock);
         let mut first = match &self.err {
-            Some(_) => vec![
-                "✖ stale".red().bold(),
-                Span::from(format!(" since {at}")).red(),
-            ],
-            None => vec![
-                "● live".green().bold(),
-                Span::from(format!(" {at}")).green(),
-            ],
+            Some(_) => vec![Span::from(format!("● stale since {at}")).red().bold()],
+            None => vec![Span::from(format!("● live {at}")).green()],
         };
-        let (icon, color) = phase_look(s(st, "state"));
         first.extend([
-            SEP.dark_gray(),
-            Span::from(format!("gpuq {}", s(st, "version"))).bold(),
-            Span::from(format!("  {}", self.addr)).dark_gray(),
-            SEP.dark_gray(),
-            Span::from(format!("{icon} {}", s(st, "state")))
-                .fg(color)
-                .bold(),
-            SEP.dark_gray(),
-            "◆ LLM ".magenta(),
-            Span::from(format!("{} in flight", n(st, "inflight_llm"))),
-            " · ".dark_gray(),
-            Span::from(format!("idle {}", age(n(st, "llm_idle_s")))),
+            Span::from(format!("   gpuq {}", s(st, "version"))).bold(),
+            Span::from(format!("   {}", self.addr)).dark_gray(),
+            "   state ".dark_gray(),
+            Span::from(s(st, "state").to_owned()).bold(),
+            "   LLM ".dark_gray(),
+            Span::from(format!(
+                "{} in flight, idle {}",
+                n(st, "inflight_llm"),
+                age(n(st, "llm_idle_s"))
+            )),
         ]);
         let mut second: Vec<Span> = Vec::new();
         if let Some(e) = &self.err {
-            second.extend([e.clone().red(), SEP.dark_gray()]);
+            second.push(Span::from(format!("{e}   ")).red());
         }
-        if let Some(models) = st
-            .get("backend")
-            .and_then(|b| b.get("models"))
-            .and_then(Value::as_array)
-        {
-            second.push("▣ backend ".cyan());
-            if models.is_empty() {
-                second.push("empty".dark_gray());
-            }
-            for (i, m) in models.iter().enumerate() {
-                if i > 0 {
-                    second.push(", ".dark_gray());
-                }
-                let color = match m.get("state").and_then(Value::as_str) {
-                    Some("ready" | "loaded" | "running") => Color::Green,
-                    Some("loading" | "starting" | "unloading") => Color::Yellow,
-                    Some("failed" | "error") => Color::Red,
-                    _ => Color::Reset,
+        if let Some(Value::String(e)) = st.get("backend") {
+            second.push(Span::from(format!("backend: {e}")).red());
+        } else if let Some(b) = st.get("backend") {
+            if let Some(models) = b.get("models").and_then(Value::as_array) {
+                let list: Vec<String> = models.iter().map(model_line).collect();
+                let text = if list.is_empty() {
+                    "empty".to_owned()
+                } else {
+                    list.join(", ")
                 };
-                second.push(Span::from(model_line(m)).fg(color));
+                second.push(Span::from(format!("backend {text}")).dark_gray());
             }
-        }
-        if let Some(e) = st
-            .get("backend")
-            .and_then(|b| b.get("error"))
-            .and_then(Value::as_str)
-        {
-            second.push(Span::from(format!(" {e}")).red());
+            if let Some(e) = b.get("error").and_then(Value::as_str) {
+                second.push(Span::from(format!("  {e}")).red());
+            }
         }
         if let Some(im) = st.get("immich").filter(|v| v.is_object()) {
-            let color = if s(im, "state") == "idle" {
-                Color::Green
-            } else {
-                Color::Yellow
-            };
-            second.extend([
-                SEP.dark_gray(),
-                "◎ immich ".blue(),
-                Span::from(immich_line(im)).fg(color),
-            ]);
+            second.push(Span::from(format!("   immich {}", immich_line(im))).dark_gray());
         }
         if let Some(h) = st.get("model_hold").filter(|v| v.is_object()) {
-            second.extend([
-                SEP.dark_gray(),
-                Span::from(format!("⚑ holding {}", hold_line(h))).yellow(),
-            ]);
+            second.push(Span::from(format!("   holding {}", hold_line(h))).yellow());
         }
         f.render_widget(
             Paragraph::new(vec![Line::from(first), Line::from(second)]),
@@ -615,34 +579,70 @@ impl App {
         );
     }
 
-    fn draw_table(&self, f: &mut Frame, area: Rect, pane: Pane, st: &Value) {
-        let many = arr(st, "cards").len() > 1;
+    /// A heading, the table (or "none"), extra lines, and a blank line below.
+    fn draw_section(&self, f: &mut Frame, area: Rect, pane: Pane, st: &Value, extra: Vec<Line>) {
         let rows = arr(st, pane.key());
+        let focused = pane == self.pane;
+        let title = match pane {
+            Pane::Leases => "LEASES",
+            Pane::Queue => "WAITING",
+            Pane::Holds => "HOLDS",
+        };
+        let table_h = if rows.is_empty() {
+            1
+        } else {
+            1 + rows.len().min(MAX_ROWS) as u16
+        };
+        let [head, table_a, extra_a] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(table_h),
+            Constraint::Length(extra.len() as u16),
+        ])
+        .areas(area);
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                if focused { "› ".bold() } else { "  ".into() },
+                Span::from(title).bold(),
+                Span::from(format!("  {}", rows.len())).dark_gray(),
+            ])),
+            head,
+        );
+        f.render_widget(Paragraph::new(extra), indent(extra_a));
+        if rows.is_empty() {
+            f.render_widget(Paragraph::new("none".dark_gray()), indent(table_a));
+            return;
+        }
+        let card = |w: u16| {
+            if arr(st, "cards").len() > 1 {
+                Constraint::Length(w)
+            } else {
+                Constraint::Length(0)
+            }
+        };
         let (header, widths, body): (Vec<&str>, Vec<Constraint>, Vec<Row>) = match pane {
             Pane::Leases => (
-                vec!["ID", "CLASS", "NAME", "CARD", "VRAM", "AGE", "PID", ""],
+                vec!["CLASS", "NAME", "VRAM", "AGE", "CARD", "LEASE", "PID", ""],
                 vec![
                     Constraint::Length(12),
-                    Constraint::Length(14),
-                    Constraint::Min(14),
-                    Constraint::Length(if many { 10 } else { 0 }),
-                    Constraint::Length(9),
+                    Constraint::Length(24),
+                    Constraint::Length(10),
                     Constraint::Length(7),
-                    Constraint::Length(8),
-                    Constraint::Length(17),
+                    card(8),
+                    Constraint::Length(12),
+                    Constraint::Length(9),
+                    Constraint::Length(16),
                 ],
                 rows.iter().map(lease_row).collect(),
             ),
             Pane::Queue => (
-                vec!["KIND", "CLASS", "NAME", "CARD", "VRAM", "WAIT", "WHY"],
+                vec!["CLASS", "NAME", "VRAM", "WAITED", "CARD", "WHY"],
                 vec![
-                    Constraint::Length(5),
-                    Constraint::Length(14),
-                    Constraint::Length(18),
-                    Constraint::Length(if many { 10 } else { 0 }),
-                    Constraint::Length(9),
                     Constraint::Length(12),
-                    Constraint::Min(20),
+                    Constraint::Length(24),
+                    Constraint::Length(10),
+                    Constraint::Length(9),
+                    card(8),
+                    Constraint::Fill(1),
                 ],
                 rows.iter().map(queue_row).collect(),
             ),
@@ -650,68 +650,45 @@ impl App {
                 vec!["OWNER", "CLASS", "STATE", "VRAM", "LIVES", "SINCE"],
                 vec![
                     Constraint::Length(16),
-                    Constraint::Length(14),
-                    Constraint::Length(22),
-                    Constraint::Length(9),
-                    Constraint::Min(20),
-                    Constraint::Length(9),
+                    Constraint::Length(12),
+                    Constraint::Length(18),
+                    Constraint::Length(10),
+                    Constraint::Length(28),
+                    Constraint::Length(8),
                 ],
                 rows.iter().map(hold_row).collect(),
             ),
         };
-        let focused = pane == self.pane;
-        let (icon, name) = match pane {
-            Pane::Leases => ("■", "Leases"),
-            Pane::Queue => ("◷", "Queue"),
-            Pane::Holds => ("⚑", "Holds"),
-        };
-        let block = if focused {
-            Block::bordered()
-                .title(Line::from(vec![
-                    " ▶ ".cyan().bold(),
-                    Span::from(format!("{icon} {name} ")).cyan().bold(),
-                    Span::from(format!("{} ", rows.len())).yellow().bold(),
-                ]))
-                .border_style(Style::new().cyan())
-        } else {
-            Block::bordered()
-                .title(Line::from(vec![
-                    Span::from(format!(" {icon} {name} ")).gray(),
-                    Span::from(format!("{} ", rows.len())).dark_gray(),
-                ]))
-                .border_style(Style::new().dark_gray())
-        };
         let table = Table::new(body, widths)
-            .header(Row::new(header).style(HEADER))
-            .block(block)
+            .header(Row::new(header).dark_gray())
+            .column_spacing(2)
+            .flex(Flex::Start)
             .row_highlight_style(if focused {
-                Style::new().bg(Color::Indexed(237)).bold()
+                Style::new().bg(Color::Indexed(237))
             } else {
                 Style::new()
             });
         let mut state = TableState::default();
-        if !rows.is_empty() {
-            state.select(Some(self.sel[pane.idx()]));
-        }
-        f.render_stateful_widget(table, area, &mut state);
+        state.select(Some(self.sel[pane.idx()]));
+        f.render_stateful_widget(table, indent(table_a), &mut state);
     }
 
     fn draw_footer(&self, f: &mut Frame, area: Rect) {
         let line = match &self.note {
-            Some((m, true)) => Line::from(vec!["✖ ".red().bold(), m.clone().red().bold()]),
-            Some((m, false)) => Line::from(vec!["✔ ".green().bold(), m.clone().green()]),
+            Some((m, true)) => Line::from(m.clone().red()),
+            Some((m, false)) => Line::from(m.clone().green()),
             None => Line::from(
                 KEYS.iter()
                     .flat_map(|(k, what)| {
                         [
-                            Span::from(format!(" {k} ")).black().on_cyan().bold(),
-                            Span::from(format!(" {what}  ")).gray(),
+                            Span::from(*k).bold(),
+                            Span::from(format!(" {what}   ")).dark_gray(),
                         ]
                     })
                     .collect::<Vec<_>>(),
             ),
         };
-        f.render_widget(Paragraph::new(line), area);
+        f.render_widget(Paragraph::new(line), indent(area));
     }
 
     fn draw_popup(&self, f: &mut Frame, area: Rect) {
@@ -813,12 +790,10 @@ p             processes with VRAM on each card, and their leases
 R             reload the config
 ?             this help";
 
-/// Between the parts of the header lines.
-const SEP: &str = "  │  ";
 /// The keys listed in the footer.
 const KEYS: [(&str, &str); 9] = [
     ("q", "quit"),
-    ("⇥", "pane"),
+    ("tab", "section"),
     ("↑↓", "select"),
     ("w", "why"),
     ("r", "release"),
@@ -827,41 +802,19 @@ const KEYS: [(&str, &str); 9] = [
     ("R", "reload"),
     ("?", "help"),
 ];
-/// Column headers.
-const HEADER: Style = Style::new()
-    .fg(Color::LightBlue)
-    .add_modifier(Modifier::BOLD);
-/// Class names get a color each, the same in every table and run.
-const CLASS_COLORS: [Color; 8] = [
-    Color::Cyan,
-    Color::Magenta,
-    Color::Yellow,
-    Color::LightBlue,
-    Color::LightGreen,
-    Color::LightRed,
-    Color::LightMagenta,
-    Color::LightCyan,
-];
 
-fn class_color(class: &str) -> Color {
-    let h = class.bytes().fold(0usize, |h, b| {
-        h.wrapping_mul(31).wrapping_add(usize::from(b))
-    });
-    CLASS_COLORS[h % CLASS_COLORS.len()]
+/// Rows of a section: heading, column names and rows (or "none"), extra lines, a blank line.
+fn section_h(rows: usize, extra: usize) -> u16 {
+    let table = if rows == 0 { 1 } else { 1 + rows.min(MAX_ROWS) };
+    (1 + table + extra + 1) as u16
 }
 
-fn class_cell(class: &str) -> Cell<'static> {
-    Cell::from(format!("● {class}")).fg(class_color(class))
-}
-
-/// The icon and color of an arbiter state.
-fn phase_look(state: &str) -> (&'static str, Color) {
-    match state {
-        "llm" => ("◆", Color::Magenta),
-        "jobs" => ("■", Color::LightBlue),
-        "unloading" => ("▼", Color::Yellow),
-        "restoring" => ("▲", Color::Cyan),
-        _ => ("●", Color::Gray),
+/// `area` two columns in, lined up under the section headings.
+fn indent(area: Rect) -> Rect {
+    Rect {
+        x: area.x + 2,
+        width: area.width.saturating_sub(2),
+        ..area
     }
 }
 
@@ -881,28 +834,32 @@ fn lease_mib(vram: &str, total: u64) -> u64 {
         .unwrap_or(0)
 }
 
-/// One line per card: name, state, a bar of used (and leased but unused) VRAM, the numbers.
-/// The text never sits on the bar, so it stays readable whatever the colors.
+/// `gpu0  ███▒▒░░░  5123 / 24560 MiB  21%   leased 12288 MiB   jobs, llm, amd:0000:03:00.0`.
+/// The text sits beside the bar, never on it.
 fn draw_cards(f: &mut Frame, area: Rect, st: &Value) {
     let cards = arr(st, "cards");
     let rows = Layout::vertical(vec![Constraint::Length(1); cards.len().max(1)]).split(area);
     for (c, row) in cards.iter().zip(rows.iter()) {
         let name = s(c, "name");
-        let (icon, pcolor) = phase_look(s(c, "state"));
-        let mut head = vec![
-            "▣ ".cyan(),
-            Span::from(name.to_owned()).bold(),
-            Span::from(format!(" {} ", s(c, "device"))).dark_gray(),
-            Span::from(format!("{icon} {}", s(c, "state"))).fg(pcolor),
-        ];
-        if c.get("llm").and_then(Value::as_bool) == Some(true) {
-            head.push(" ◆ llm".magenta());
+        let state = s(c, "state");
+        let mut about = vec![state];
+        // The LLM's own card, while jobs hold it.
+        if c.get("llm").and_then(Value::as_bool) == Some(true) && state != "llm" {
+            about.push("LLM card");
         }
-        head.push(Span::from("  "));
+        about.push(s(c, "device"));
+        let about = Span::from(format!("   {}", about.join(", "))).dark_gray();
+        let head = Span::from(format!("{name:<6}")).bold();
         let Some(v) = c.get("vram").filter(|v| v.is_object()) else {
             let e = c.get("vram_error").and_then(Value::as_str).unwrap_or("?");
-            head.push(Span::from(format!("✖ VRAM unreadable: {e}")).red());
-            f.render_widget(Paragraph::new(Line::from(head)), *row);
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    head,
+                    Span::from(format!("VRAM unreadable: {e}")).red(),
+                    about,
+                ])),
+                *row,
+            );
             continue;
         };
         let (used, total) = (n(v, "used_mib"), n(v, "total_mib"));
@@ -922,16 +879,14 @@ fn draw_cards(f: &mut Frame, area: Rect, st: &Value) {
             _ => Color::Green,
         };
         let tail = vec![
-            Span::from(format!("  {used}/{total} MiB "))
-                .fg(color)
-                .bold(),
+            Span::from(format!("  {used} / {total} MiB  ")),
             Span::from(format!("{:.0}%", ratio * 100.0)).fg(color),
-            "   ▒ ".blue(),
-            Span::from(format!("leased {leased} MiB")).light_blue(),
+            Span::from(format!("   leased {leased} MiB")).dark_gray(),
+            about,
         ];
-        let fixed = Line::from(head.clone()).width() + Line::from(tail.clone()).width();
-        let bar_w = usize::from(row.width).saturating_sub(fixed).min(60);
-        let mut line = head;
+        let fixed = head.width() + Line::from(tail.clone()).width();
+        let bar_w = usize::from(row.width).saturating_sub(fixed).min(40);
+        let mut line = vec![head];
         if bar_w >= 10 {
             line.extend(bar(bar_w, used, leased, total, color));
         }
@@ -940,7 +895,7 @@ fn draw_cards(f: &mut Frame, area: Rect, st: &Value) {
     }
 }
 
-/// `width` cells: `█` for VRAM in use, `▒` for VRAM leased but not in use yet, `░` free.
+/// `width` cells: `█` VRAM in use, `▒` leased but not in use yet, `░` free.
 fn bar(width: usize, used: u64, leased: u64, total: u64, color: Color) -> Vec<Span<'static>> {
     let mut spans: Vec<Span> = Vec::new();
     let mut run = (' ', 0usize);
@@ -951,7 +906,7 @@ fn bar(width: usize, used: u64, leased: u64, total: u64, color: Color) -> Vec<Sp
         let text: String = std::iter::repeat(ch).take(len).collect();
         spans.push(match ch {
             '█' => Span::from(text).fg(color),
-            '▒' => Span::from(text).blue(),
+            '▒' => Span::from(text).fg(color).dim(),
             _ => Span::from(text).dark_gray(),
         });
     };
@@ -976,170 +931,121 @@ fn bar(width: usize, used: u64, leased: u64, total: u64, color: Color) -> Vec<Sp
 }
 
 fn lease_row(l: &Value) -> Row<'static> {
-    let flag = if l.get("yield_requested").and_then(Value::as_bool) == Some(true) {
-        Cell::from("⚑ yield requested").yellow().bold()
+    let note = if l.get("yield_requested").and_then(Value::as_bool) == Some(true) {
+        Cell::from("asked to yield").yellow()
     } else if l.get("yieldable").and_then(Value::as_bool) == Some(true) {
-        Cell::from("↻ yieldable").green()
+        Cell::from("yieldable").dark_gray()
     } else {
-        Cell::from("■ not yieldable").dark_gray()
+        Cell::from("")
     };
     let pid = l
         .get("pid")
         .and_then(Value::as_u64)
         .map_or("-".to_owned(), |p| p.to_string());
     Row::new(vec![
-        Cell::from(s(l, "id").to_owned()).dark_gray(),
-        class_cell(s(l, "class")),
+        Cell::from(s(l, "class").to_owned()),
         Cell::from(s(l, "name").to_owned()).bold(),
-        Cell::from(s(l, "card").to_owned()).cyan(),
-        Cell::from(s(l, "vram").to_owned()).light_blue(),
+        Cell::from(s(l, "vram").to_owned()),
         Cell::from(age(n(l, "age_s"))),
+        Cell::from(s(l, "card").to_owned()),
+        Cell::from(s(l, "id").to_owned()).dark_gray(),
         Cell::from(pid).dark_gray(),
-        flag,
+        note,
     ])
 }
 
 fn queue_row(w: &Value) -> Row<'static> {
-    let overdue = w.get("overdue").and_then(Value::as_bool) == Some(true);
-    let wait = if overdue {
-        Cell::from(format!("◷ {} !", age(n(w, "wait_s"))))
-            .red()
-            .bold()
+    let waited = age(n(w, "wait_s"));
+    let waited = if w.get("overdue").and_then(Value::as_bool) == Some(true) {
+        Cell::from(format!("{waited} !")).red()
     } else {
-        Cell::from(format!("◷ {}", age(n(w, "wait_s")))).yellow()
+        Cell::from(waited)
     };
-    let kind = match s(w, "kind") {
-        "llm" => Cell::from("◆ llm").magenta(),
-        "job" => Cell::from("■ job").light_blue(),
-        k => Cell::from(k.to_owned()),
+    let vram = match (s(w, "kind"), w.get("vram").and_then(Value::as_str)) {
+        ("llm", _) => "LLM".to_owned(),
+        (_, Some(v)) => v.to_owned(),
+        _ => "-".to_owned(),
     };
     Row::new(vec![
-        kind,
-        class_cell(s(w, "class")),
+        Cell::from(s(w, "class").to_owned()),
         Cell::from(s(w, "name").to_owned()).bold(),
-        Cell::from(s(w, "card").to_owned()).cyan(),
-        Cell::from(
-            w.get("vram")
-                .and_then(Value::as_str)
-                .unwrap_or("-")
-                .to_owned(),
-        )
-        .light_blue(),
-        wait,
-        Cell::from(s(w, "why").to_owned()).gray().italic(),
+        Cell::from(vram),
+        waited,
+        Cell::from(s(w, "card").to_owned()),
+        Cell::from(s(w, "why").to_owned()).dark_gray(),
     ])
 }
 
 fn hold_row(h: &Value) -> Row<'static> {
     let state = match h.get("lease").and_then(Value::as_str) {
-        Some(l) => Cell::from(format!("✔ granted {l}")).green(),
-        None => Cell::from("◷ queued").yellow(),
+        Some(l) => Cell::from(format!("granted {l}")),
+        None => Cell::from("queued").yellow(),
     };
     let lives = match h.get("pid").and_then(Value::as_u64) {
-        Some(pid) => Cell::from(format!(
-            "▸ pid {pid} {}",
+        Some(pid) => format!(
+            "while pid {pid} {}",
             h.get("cmd").and_then(Value::as_str).unwrap_or("")
-        )),
-        None => Cell::from("∞ until released").magenta(),
+        ),
+        None => "until released".to_owned(),
     };
     Row::new(vec![
         Cell::from(s(h, "owner").to_owned()).bold(),
-        class_cell(s(h, "class")),
+        Cell::from(s(h, "class").to_owned()),
         state,
-        Cell::from(s(h, "vram").to_owned()).light_blue(),
-        lives,
+        Cell::from(s(h, "vram").to_owned()),
+        Cell::from(lives).dark_gray(),
         Cell::from(clock(n(h, "since"))).dark_gray(),
     ])
 }
 
-fn draw_waits(f: &mut Frame, area: Rect, ws: &serde_json::Map<String, Value>) {
-    let rows = ws.iter().map(|(class, v)| {
-        let x = |k: &str| v.get(k).and_then(Value::as_f64).unwrap_or(0.0);
-        let mean = x("total_s") / n(v, "count").max(1) as f64;
-        let over = n(v, "over_max_wait");
-        let over = if over > 0 {
-            Cell::from(format!("✖ {over}")).red().bold()
-        } else {
-            Cell::from("✔ 0").green()
-        };
-        Row::new(vec![
-            class_cell(class),
-            Cell::from(n(v, "count").to_string()).light_blue(),
-            Cell::from(age(mean.round() as u64)),
-            Cell::from(age(x("max_s").round() as u64)).yellow(),
-            Cell::from(age(x("last_s").round() as u64)),
-            over,
-        ])
-    });
-    let widths = [
-        Constraint::Length(14),
-        Constraint::Length(7),
-        Constraint::Length(8),
-        Constraint::Length(8),
-        Constraint::Length(8),
-        Constraint::Length(9),
-    ];
-    f.render_widget(
-        Table::new(rows, widths)
-            .header(Row::new(["CLASS", "SERVED", "MEAN", "MAX", "LAST", "PAST MAX"]).style(HEADER))
-            .block(
-                Block::bordered()
-                    .title(" Σ Queue waits ".gray())
-                    .border_style(Style::new().dark_gray()),
-            ),
-        area,
-    );
+/// One line per class whose waits went past its `max_wait` (from `wait_stats`).
+fn overdue_lines(st: &Value) -> Vec<Line<'static>> {
+    let Some(ws) = st.get("wait_stats").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    ws.iter()
+        .filter(|(_, v)| n(v, "over_max_wait") > 0)
+        .map(|(class, v)| {
+            let f = |k: &str| v.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+            let mean = f("total_s") / n(v, "count").max(1) as f64;
+            Line::from(
+                format!(
+                    "! {class}: {} of {} waits went past max_wait (mean {}, longest {})",
+                    n(v, "over_max_wait"),
+                    n(v, "count"),
+                    age(mean.round() as u64),
+                    age(f("max_s").round() as u64)
+                )
+                .yellow(),
+            )
+        })
+        .collect()
 }
 
 fn draw_history(f: &mut Frame, area: Rect, st: &Value) {
+    let [head, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    f.render_widget(Paragraph::new(Line::from("  RECENT".bold())), head);
     let history = arr(st, "history");
-    let fit = usize::from(area.height.saturating_sub(2));
+    let fit = usize::from(body.height);
     let lines: Vec<Line> = history[history.len().saturating_sub(fit)..]
         .iter()
         .map(|h| {
             let msg = s(h, "msg");
-            let (icon, color) = event_look(msg);
+            let lower = msg.to_ascii_lowercase();
+            let problem = ["error", "fail", "cannot", "refused", "max_wait"]
+                .iter()
+                .any(|w| lower.contains(w));
             Line::from(vec![
-                Span::from(format!("{} ", clock(n(h, "t")))).dark_gray(),
-                Span::from(format!("{icon} ")).fg(color).bold(),
-                Span::from(msg.to_owned()).fg(color),
+                Span::from(format!("{}  ", clock(n(h, "t")))).dark_gray(),
+                if problem {
+                    Span::from(msg.to_owned()).red()
+                } else {
+                    Span::from(msg.to_owned())
+                },
             ])
         })
         .collect();
-    f.render_widget(
-        Paragraph::new(lines).block(
-            Block::bordered()
-                .title(" ≡ Recent ".gray())
-                .border_style(Style::new().dark_gray()),
-        ),
-        area,
-    );
-}
-
-/// The icon and color of a history line, from its first words.
-fn event_look(msg: &str) -> (&'static str, Color) {
-    let lower = msg.to_ascii_lowercase();
-    let first = lower.split_whitespace().next().unwrap_or("");
-    if ["error", "fail", "warn", "cannot", "refused"]
-        .iter()
-        .any(|w| lower.contains(w))
-    {
-        return ("✖", Color::Red);
-    }
-    if lower.contains("max_wait") {
-        return ("◷", Color::LightRed);
-    }
-    match first {
-        "grant" | "granted" => ("✔", Color::Green),
-        "release" | "released" | "revoked" => ("↩", Color::LightBlue),
-        "queue" | "queued" => ("◷", Color::Yellow),
-        "ask" | "yield" => ("⚑", Color::Yellow),
-        "resume" | "resumed" => ("↻", Color::Cyan),
-        "hold" | "held" => ("⚑", Color::Magenta),
-        "unload" | "unloaded" | "unloading" => ("▼", Color::Magenta),
-        "load" | "loaded" | "reload" | "reloaded" | "restore" | "restored" => ("▲", Color::Magenta),
-        _ => ("·", Color::Reset),
-    }
+    f.render_widget(Paragraph::new(lines), indent(body));
 }
 
 /// A box `pct` percent wide and `h` rows high (at most the area's) in the middle of `area`.
@@ -1218,16 +1124,19 @@ mod tests {
     #[test]
     fn shows_cards_leases_queue_holds_and_waits() {
         let out = screen(&app());
-        assert!(out.contains("20000/24560 MiB 81%"), "{out}");
+        assert!(out.contains("20000 / 24560 MiB  81%"), "{out}");
         assert!(out.contains("● live"), "{out}");
-        assert!(out.contains("✔ grant L1-2"), "{out}");
+        assert!(out.contains("grant L1-2"), "{out}");
         // Both leases are on gpu0: 8192 + 12288.
         assert!(out.contains("leased 20480 MiB"), "{out}");
         assert!(out.contains("L1-1") && out.contains("gpu-tts"), "{out}");
         assert!(out.contains("6m40s !"), "overdue wait is marked: {out}");
         assert!(out.contains("needs 4096 MiB, 3000 free"), "{out}");
         assert!(out.contains("steam") && out.contains("queued"), "{out}");
-        assert!(out.contains("PAST MAX"), "{out}");
+        assert!(
+            out.contains("! voice: 1 of 4 waits went past max_wait"),
+            "{out}"
+        );
         assert!(out.contains("grant L1-2 realtime/promo"), "{out}");
     }
 
@@ -1239,7 +1148,7 @@ mod tests {
         let mut a = app();
         a.update(Err("gpuq did not answer within 3s".into()));
         let out = screen(&a);
-        assert!(out.contains("✖ stale since"), "{out}");
+        assert!(out.contains("● stale since"), "{out}");
         assert!(out.contains("gpuq did not answer within 3s"), "{out}");
         assert!(out.contains("L1-2"), "last status stays on screen: {out}");
     }
@@ -1248,18 +1157,23 @@ mod tests {
     fn card_text_is_not_drawn_over_the_bar() {
         let (w, h) = (140, 40);
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-        t.draw(|f| app().draw(f)).unwrap();
+        let mut st = status();
+        st["cards"][0]["vram"]["used_mib"] = json!(10000);
+        let mut a = App::new("127.0.0.1:9390");
+        a.update(Ok(st));
+        t.draw(|f| a.draw(f)).unwrap();
         let buf = t.backend().buffer();
-        // The card is the third line: name, bar, then the numbers on the default background.
-        let row: Vec<_> = buf.content[usize::from(w) * 2..usize::from(w) * 3].to_vec();
+        // The card is the fourth line (header, blank line): name, bar, then the numbers on
+        // the default background.
+        let row: Vec<_> = buf.content[usize::from(w) * 3..usize::from(w) * 4].to_vec();
         let text: String = row.iter().map(|c| c.symbol()).collect();
-        let start = text.find("20000/24560").expect(&text);
+        let start = text.find("10000 / 24560").expect(&text);
         let start = text[..start].chars().count();
         assert!(
             row[start..start + 11].iter().all(|c| c.bg == Color::Reset),
             "{text}"
         );
-        // 20000 of 24560 used, 20480 leased: a used part, a leased part, a free part.
+        // 10000 of 24560 used, 20480 leased: a used part, a leased part, a free part.
         assert!(
             text.contains('█') && text.contains('▒') && text.contains('░'),
             "{text}"
