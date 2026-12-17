@@ -36,6 +36,7 @@ mod actor;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -540,7 +541,7 @@ pub struct LeaseRequest {
     pub yieldable: bool,
     pub name: String,
     pub pid: Option<u32>,
-    /// Re-adopt a lease granted before a gpuq restart instead of queueing.
+    /// Re-adopt a lease by its unguessable id, within the short resume window.
     pub resume_id: Option<String>,
     pub card: CardSel,
 }
@@ -564,6 +565,15 @@ pub enum ArbiterError {
     /// Refused at once by a holder's `deny`: the reason and hint.
     #[error("{0}")]
     Denied(String),
+    /// The `resume_id` was never issued, or its short resume window has passed.
+    #[error("unknown or expired resume_id")]
+    ResumeUnknown,
+    /// The lease was ended by `gpuq release` or evicted; its id can never be resumed.
+    #[error("lease '{0}' was revoked and cannot be resumed")]
+    ResumeRevoked(String),
+    /// Another connection already holds (or is waiting for) this lease id.
+    #[error("lease '{0}' is already active")]
+    LeaseAlreadyActive(String),
 }
 
 // ------------------------------------------------------------------------ status
@@ -702,7 +712,16 @@ enum Msg {
     Acquire {
         id: u64,
         req: LeaseRequest,
-        reply: oneshot::Sender<Granted>,
+        reply: oneshot::Sender<Result<Granted, ArbiterError>>,
+    },
+    /// Whether a `resume_id` is known, unexpired and not already in use.
+    CheckResume(String, oneshot::Sender<Result<(), ArbiterError>>),
+    /// Persist resume capabilities here so a restart can take them up again.
+    ResumeFile(PathBuf),
+    /// Re-register a hold's lease id from the daemon's own state file after a restart.
+    SeedResume {
+        id: String,
+        req: LeaseRequest,
     },
     /// A waiter (LLM request or job) went away before it was served.
     Cancel(u64),
@@ -723,6 +742,9 @@ enum Msg {
 #[derive(Debug)]
 struct Granted {
     id: String,
+    class: String,
+    vram: Vram,
+    yieldable: bool,
     cards: Vec<String>,
     env: Vec<(String, String)>,
     yield_rx: watch::Receiver<bool>,
@@ -913,29 +935,52 @@ impl Handle {
         }
     }
 
+    /// Refuse a `resume_id` that was never issued, has expired, was revoked or is already in
+    /// use. Busy cards are not an error: the resumed lease waits in the queue like any other.
+    pub async fn check_resume(&self, resume_id: &str) -> Result<(), ArbiterError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Msg::CheckResume(resume_id.to_owned(), reply))?;
+        rx.await.map_err(|_| ArbiterError::Closed)?
+    }
+
+    /// Keep resume capabilities in `path` so clients can re-adopt leases after a restart.
+    pub fn set_resume_file(&self, path: PathBuf) {
+        let _ = self.send(Msg::ResumeFile(path));
+    }
+
+    /// Re-register a persisted hold's lease id after a daemon restart (trusted local state).
+    pub fn seed_resume(&self, req: &LeaseRequest) {
+        if let Some(id) = req.resume_id.as_deref().filter(|r| !r.is_empty()) {
+            let _ = self.send(Msg::SeedResume {
+                id: id.to_owned(),
+                req: req.clone(),
+            });
+        }
+    }
+
     pub async fn acquire(&self, req: LeaseRequest) -> Result<Lease, ArbiterError> {
         self.check_card(&req.card)?;
-        if req.resume_id.is_none() {
+        let resuming = req.resume_id.as_deref().is_some_and(|r| !r.is_empty());
+        if !resuming {
             self.check_denied(&req.class).await?;
         }
         let id = self.next_id();
         let (reply, rx) = oneshot::channel();
-        let (class, vram, yieldable) = (req.class.clone(), req.vram, req.yieldable);
         self.send(Msg::Acquire { id, req, reply })?;
         let cancel = CancelOnDrop {
             tx: self.tx.clone(),
             id,
         };
-        let granted = rx.await.map_err(|_| ArbiterError::Closed)?;
+        let granted = rx.await.map_err(|_| ArbiterError::Closed)??;
         cancel.disarm();
         Ok(Lease {
             id: granted.id,
             card: granted.cards.join(","),
             cards: granted.cards,
             env: granted.env,
-            class,
-            vram,
-            yieldable,
+            class: granted.class,
+            vram: granted.vram,
+            yieldable: granted.yieldable,
             yield_rx: granted.yield_rx,
             revoke_rx: granted.revoke_rx,
             tx: self.tx.clone(),

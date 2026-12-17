@@ -35,6 +35,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `wait_for_llm_idle`; `idle_wait_classes` is kept as shorthand for `"idle"`.
 - A revoked lease also reads as a yield request, so services managed by gpuq stop when
   evicted or released.
+- `resume_id` only accepts unguessable lease ids issued by gpuq, within a short window
+  after a connection loss or restart; busy cards re-queue the lease and duplicate,
+  expired or revoked ids are refused.
 
 ### Fixed
 

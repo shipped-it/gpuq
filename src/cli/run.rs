@@ -232,11 +232,17 @@ impl Session {
                     }
                 }
             }
-            self.stream = Some(self.readopt().await);
+            match self.readopt().await {
+                Readopt::Stream(stream) => self.stream = Some(stream),
+                Readopt::Gone => {
+                    self.revoked = true;
+                    return Ask::Revoked;
+                }
+            }
         }
     }
 
-    async fn readopt(&self) -> LeaseStream {
+    async fn readopt(&self) -> Readopt {
         let mut body = self.body.clone();
         body["resume_id"] = json!(self.id);
         // Adopt on the cards that were granted, not on "any".
@@ -251,21 +257,35 @@ impl Session {
             }
         }
         loop {
-            if let Ok(mut stream) = LeaseStream::open(&self.addr, &body).await {
-                loop {
+            match LeaseStream::open(&self.addr, &body).await {
+                Ok(mut stream) => loop {
                     match stream.next().await {
                         Ok(Some(Event::Granted(..))) => {
                             say(&format!("re-adopted {}", self.id));
-                            return stream;
+                            return Readopt::Stream(stream);
                         }
                         Ok(Some(_)) => {}
                         _ => break,
                     }
+                },
+                Err(ClientError::Refused(m))
+                    if m.contains("revoked") || m.contains("unknown or expired") =>
+                {
+                    say("lease can no longer be re-adopted");
+                    return Readopt::Gone;
                 }
+                Err(_) => {}
             }
             tokio::time::sleep(READOPT_EVERY).await;
         }
     }
+}
+
+/// Result of trying to re-adopt a lost lease.
+enum Readopt {
+    Stream(LeaseStream),
+    /// The capability was revoked or expired; stop trying and tell the job.
+    Gone,
 }
 
 /// `wait_yield` for a session that may not exist (fallback mode).

@@ -9,7 +9,7 @@ mod common;
 use std::time::Duration;
 
 use common::*;
-use gpuq::arbiter::{Phase, Vram, WaiterKind};
+use gpuq::arbiter::{ArbiterError, Phase, Vram, WaiterKind};
 use tokio::time::{sleep, timeout, Instant};
 
 #[tokio::test(start_paused = true)]
@@ -372,17 +372,144 @@ async fn abandoned_held_request_leaves_queue() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn resumed_lease_is_adopted_without_queueing() {
+async fn lost_lease_can_be_re_adopted_within_the_window() {
     let rig = Rig::start(|_| {}).await;
+    let lease = rig.lease("batch", 1000, false, "job").await;
+    let id = lease.id().to_owned();
+    assert!(id.starts_with('L') && id.len() > 10, "{id}");
+    drop(lease);
+    rig.wait_for(|st, _| st.leases.is_empty()).await;
     let mut req = request("batch", Vram::Mib(1000), false, "job");
-    req.resume_id = Some("L-old".into());
-    let lease = timeout(secs(1.0), rig.handle.acquire(req))
+    req.resume_id = Some(id.clone());
+    let again = timeout(secs(1.0), rig.handle.acquire(req))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(lease.id(), "L-old");
-    assert!(rig.status().await.leases.iter().any(|l| l.id == "L-old"));
+    assert_eq!(again.id(), id);
+    assert!(rig.status().await.leases.iter().any(|l| l.id == id));
+    drop(again);
+}
+
+#[tokio::test(start_paused = true)]
+async fn arbitrary_resume_id_is_refused() {
+    let rig = Rig::start(|_| {}).await;
+    let mut req = request("batch", Vram::Mib(1000), false, "job");
+    req.resume_id = Some("L-old".into());
+    let err = timeout(secs(1.0), rig.handle.acquire(req))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(err, ArbiterError::ResumeUnknown), "{err:?}");
+    assert!(rig.status().await.leases.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn duplicate_active_resume_id_is_refused() {
+    let rig = Rig::start(|_| {}).await;
+    let lease = rig.lease("batch", 1000, false, "job").await;
+    let id = lease.id().to_owned();
+    let mut req = request("batch", Vram::Mib(1000), false, "job");
+    req.resume_id = Some(id.clone());
+    let err = timeout(secs(1.0), rig.handle.acquire(req))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(&err, ArbiterError::LeaseAlreadyActive(x) if x == &id),
+        "{err:?}"
+    );
+    assert_eq!(rig.status().await.leases.len(), 1);
     drop(lease);
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_after_revocation_is_refused() {
+    let rig = Rig::start(|_| {}).await;
+    let lease = rig.lease("batch", 1000, false, "job").await;
+    let id = lease.id().to_owned();
+    assert!(rig.handle.release(&id).await.unwrap().is_ok());
+    drop(lease);
+    rig.wait_for(|st, _| st.leases.is_empty()).await;
+    let mut req = request("batch", Vram::Mib(1000), false, "job");
+    req.resume_id = Some(id.clone());
+    let err = timeout(secs(1.0), rig.handle.acquire(req))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(&err, ArbiterError::ResumeRevoked(x) if x == &id),
+        "{err:?}"
+    );
+    assert!(rig.status().await.leases.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_while_cards_busy_requeues() {
+    let rig = Rig::start(|_| {}).await;
+    let first = rig.lease("batch", 1000, false, "job").await;
+    let id = first.id().to_owned();
+    drop(first);
+    rig.wait_for(|st, _| st.leases.is_empty()).await;
+    let busy = rig.lease("batch", 24000, false, "busy").await;
+    let mut req = request("batch", Vram::Mib(1000), false, "job");
+    req.resume_id = Some(id.clone());
+    let acq = tokio::spawn({
+        let handle = rig.handle.clone();
+        async move { handle.acquire(req).await }
+    });
+    sleep(secs(0.3)).await;
+    assert!(!acq.is_finished());
+    let st = rig.status().await;
+    assert_eq!(st.leases.len(), 1);
+    assert_eq!(st.leases[0].name, "busy");
+    assert!(st.queue.iter().any(|q| q.name == "job"));
+    drop(busy);
+    let again = timeout(secs(2.0), acq).await.unwrap().unwrap().unwrap();
+    assert_eq!(again.id(), id);
+    assert_eq!(rig.status().await.leases.len(), 1);
+    drop(again);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_resume_id_is_refused() {
+    let rig = Rig::start(|s| s.tuning.resume_grace = secs(1.0)).await;
+    let lease = rig.lease("batch", 1000, false, "job").await;
+    let id = lease.id().to_owned();
+    drop(lease);
+    rig.wait_for(|st, _| st.leases.is_empty()).await;
+    sleep(secs(6.0)).await; // past the 5 s minimum resume window
+    let mut req = request("batch", Vram::Mib(1000), false, "job");
+    req.resume_id = Some(id);
+    let err = timeout(secs(1.0), rig.handle.acquire(req))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(err, ArbiterError::ResumeUnknown), "{err:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_capability_survives_a_restart_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("resumes.json");
+    let rig = Rig::start_with(false, None, |s| s.tuning.resume_grace = secs(30.0)).await;
+    rig.handle.set_resume_file(file.clone());
+    rig.status().await;
+    let lease = rig.lease("batch", 1000, false, "job").await;
+    let id = lease.id().to_owned();
+    drop(lease);
+    rig.wait_for(|st, _| st.leases.is_empty()).await;
+    assert!(file.exists());
+    let rig2 = Rig::start_with(false, None, |s| s.tuning.resume_grace = secs(30.0)).await;
+    rig2.handle.set_resume_file(file);
+    rig2.status().await;
+    let mut req = request("batch", Vram::Mib(1000), false, "job");
+    req.resume_id = Some(id.clone());
+    let again = timeout(secs(1.0), rig2.handle.acquire(req))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.id(), id);
+    drop(again);
 }
 
 #[tokio::test(start_paused = true)]

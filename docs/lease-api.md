@@ -41,10 +41,10 @@ Body: a JSON object (at most 64 KiB). Every field is optional.
 | `yieldable` | `false` | If true, gpuq may ask you to give the card back. |
 | `name` | none | Shown in `gpuq status`. |
 | `pid` | none | Your process id, shown in status. |
-| `card` | any card with room | A card name from `gpuq status`; `"any"` for the first card with room; `"all"` for every card at once; a comma list such as `"gpu0,gpu1"` for those cards at once; `"primary"` for the first card. Missing or `null`: any card with room, or the primary card when no card has `visible_devices`. With `resume_id`, the lease is re-adopted on the cards named. |
+| `card` | any card with room | A card name from `gpuq status`; `"any"` for the first card with room; `"all"` for every card at once; a comma list such as `"gpu0,gpu1"` for those cards at once; `"primary"` for the first card. Missing or `null`: any card with room, or the primary card when no card has `visible_devices`. With `resume_id`, the lease is re-adopted on the cards it was granted, if they are free again. |
 | `cards` | none | A list of card names, all held at once: `["gpu0", "gpu1"]`. Same as a comma list in `card`. |
 | `card_count` | none | A number of cards, all held at once, any that have room (like `"any"`, for several). |
-| `resume_id` | none | Re-adopt a lease you held before (for example across a gpuq restart) under the same id, without queueing. |
+| `resume_id` | none | Re-adopt a lease you held before (for example after losing the connection or across a gpuq restart) under the same id. Only an id from a `granted` event works, and only for a short window (at least 5 s, or `resume_grace_s` if longer) after the lease ends or gpuq restarts. If the cards are busy again, the lease waits in the queue; if the lease was revoked (`gpuq release` or evicted), or its id is unknown, expired or already active, the request is refused. |
 
 Use at most one of `card`, `cards` and `card_count`. `vram` applies to each card of the lease.
 
@@ -68,10 +68,10 @@ object per line:
 |---|---|
 | `{"event":"queued"}` | Immediately. |
 | `{"event":"ping"}` | Every 15 s while queued and while holding. Ignore it. |
-| `{"event":"granted","id":"...","card":"gpu0","cards":["gpu0"],"env":{},"yield_signal":"SIGUSR1"}` | Once, when the cards are yours. `cards` lists the cards you got, in grant order; `card` is the same names joined with commas (just the name for one card, never `any`). `env` is an object of variables that point your program at them, for example `{"CUDA_VISIBLE_DEVICES":"1"}` or, for two cards, `{"CUDA_VISIBLE_DEVICES":"GPU-a,GPU-b"}`; empty when the cards have none. `yield_signal` is gpuq's configured `[run] yield_signal`, for clients that pass yields on as a signal. |
+| `{"event":"granted","id":"...","card":"gpu0","cards":["gpu0"],"env":{},"yield_signal":"SIGUSR1"}` | Once, when the cards are yours. `id` is an unguessable lease id and the only value accepted as `resume_id` for this lease. `cards` lists the cards you got, in grant order; `card` is the same names joined with commas (just the name for one card, never `any`). `env` is an object of variables that point your program at them, for example `{"CUDA_VISIBLE_DEVICES":"1"}` or, for two cards, `{"CUDA_VISIBLE_DEVICES":"GPU-a,GPU-b"}`; empty when the cards have none. `yield_signal` is gpuq's configured `[run] yield_signal`, for clients that pass yields on as a signal. |
 | `{"event":"yield"}` | At most once, only for yieldable leases, when something more important is waiting. |
 | `{"event":"denied","error":"..."}` | The request was refused after all (a holder's `deny` arrived meanwhile); the stream closes. Usually a refusal is a 409 answer instead. |
-| `{"event":"revoked"}` | Someone ended the lease with `gpuq release` (`POST /release`). The card is no longer yours; the stream then closes. Do not reconnect with `resume_id`. `gpuq run` sends the job its yield signal (SIGTERM if not yieldable). |
+| `{"event":"revoked"}` | Someone ended the lease with `gpuq release` (`POST /release`) or evicted it. The card is no longer yours; the stream then closes. Do not reconnect with `resume_id`: a revoked id is refused. `gpuq run` sends the job its yield signal (SIGTERM if not yieldable). |
 
 Apart from `revoked`, there is no terminal event. The stream just stays open.
 
@@ -81,8 +81,10 @@ Apart from `revoked`, there is no terminal event. The stream just stays open.
   A yieldable lease that ignores the request keeps the card; the waiter keeps waiting.
 - Dead clients are noticed at once when the socket closes. A peer that vanishes without
   closing is noticed by a failed ping write or the TCP timeout (about two ping intervals).
-- If your connection drops but you are still working, reconnect with the same `resume_id`.
-  `gpuq run` does this every 2 s.
+- If your connection drops but you are still working, reconnect with `resume_id` set to the
+  lease `id` you were granted, within the short resume window. If its cards were reassigned
+  in the meantime, the resumed lease waits in the queue like any other; it never overlaps
+  another lease. `gpuq run` does this every 2 s.
 
 ## Other routes
 

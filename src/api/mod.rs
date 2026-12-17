@@ -609,6 +609,17 @@ impl Api {
         if let Err(e) = self.arbiter.check_card(&lease_req.card) {
             return json_resp(StatusCode::BAD_REQUEST, json!({"error": e.to_string()}));
         }
+        if let Some(resume) = lease_req.resume_id.as_deref() {
+            if let Err(e) = self.arbiter.check_resume(resume).await {
+                let status = match e {
+                    ArbiterError::LeaseAlreadyActive(_) | ArbiterError::ResumeRevoked(_) => {
+                        StatusCode::CONFLICT
+                    }
+                    _ => StatusCode::BAD_REQUEST,
+                };
+                return json_resp(status, json!({"error": e.to_string()}));
+            }
+        }
         if lease_req.resume_id.is_none() {
             match self.arbiter.check_denied(&lease_req.class).await {
                 Err(e @ ArbiterError::Denied(_)) => {

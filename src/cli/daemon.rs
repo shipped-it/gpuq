@@ -417,6 +417,11 @@ async fn serve(cfg: Config, path: Option<&Path>) -> Result<(), String> {
         .find(|c| c.name == desktop_card)
         .map(|c| c.probe.clone());
     let handle = arbiter::spawn_cards(cfg.arbiter_settings(), cards, 0, backend.clone(), hook);
+    if let Some(path) = cfg.api.holds_path() {
+        // Per API port so concurrent daemons do not share one file; the same daemon keeps
+        // its path across a restart on the same address.
+        handle.set_resume_file(path.with_file_name(format!("resumes-{}.json", cfg.api.port)));
+    }
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut tasks = JoinSet::new();
 

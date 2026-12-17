@@ -28,20 +28,22 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::future::join_all;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{sleep, sleep_until, timeout, Instant};
+use uuid::Uuid;
 
 use super::{
-    merge_env, CardSel, CardStatus, Classes, Granted, HistoryEntry, IdleWait, LeaseRequest,
-    LeaseStatus, ModelHold, Msg, OffloadHook, QueueStatus, Settings, Status, Tuning, Vram,
-    WaiterKind,
+    merge_env, ArbiterError, CardSel, CardStatus, Classes, Granted, HistoryEntry, IdleWait,
+    LeaseRequest, LeaseStatus, ModelHold, Msg, OffloadHook, QueueStatus, Settings, Status, Tuning,
+    Vram, WaiterKind,
 };
 use crate::backend::{Backend, BackendError, Placement};
 use crate::probe::{VramProbe, VramReading};
@@ -60,6 +62,9 @@ const RECENT_ADMITS: usize = 64;
 const MIN_POLL: Duration = Duration::from_millis(50);
 /// A probe read that takes longer counts as failed, for that card only.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Shortest window in which a lost lease may be re-adopted by its id. `resume_grace_s` can
+/// make it longer; the floor keeps `gpuq run`'s 2 s reconnect loop usable.
+const MIN_RESUME_WINDOW: Duration = Duration::from_secs(5);
 
 /// Who owns the card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -443,7 +448,9 @@ enum Want {
         vram: Vram,
         yieldable: bool,
         pid: Option<u32>,
-        reply: oneshot::Sender<Granted>,
+        reply: oneshot::Sender<Result<Granted, ArbiterError>>,
+        /// Set when this waiter re-adopts an existing lease id.
+        resume_id: Option<String>,
     },
     Llm {
         model: String,
@@ -494,11 +501,18 @@ impl Waiter {
             Want::Llm { .. } => None,
         }
     }
+
+    fn resume_id(&self) -> Option<&str> {
+        match &self.want {
+            Want::Job { resume_id, .. } => resume_id.as_deref(),
+            Want::Llm { .. } => None,
+        }
+    }
 }
 
 struct LeaseRec {
     id: String,
-    /// Handle-side id of the request that got it (None for a resumed lease).
+    /// Handle-side id of the request that got it.
     handle: Option<u64>,
     class: String,
     prio: u32,
@@ -513,6 +527,33 @@ struct LeaseRec {
     pid: Option<u32>,
     /// The cards it holds, in grant order.
     cards: Vec<usize>,
+}
+
+/// A capability issued on grant, kept briefly after the lease ends so its client can re-adopt.
+#[derive(Clone, Debug)]
+struct ResumeEntry {
+    class: String,
+    name: String,
+    vram: Vram,
+    yieldable: bool,
+    pid: Option<u32>,
+    cards: Vec<usize>,
+    /// None while active or queued; Some when released, or when a revocation tombstone ages out.
+    expires_at: Option<Instant>,
+    revoked: bool,
+}
+
+/// On-disk form of a [`ResumeEntry`]. `vram_mib: None` is the whole card.
+#[derive(Serialize, Deserialize)]
+struct SavedResume {
+    id: String,
+    class: String,
+    name: String,
+    vram_mib: Option<Mib>,
+    yieldable: bool,
+    pid: Option<u32>,
+    cards: Vec<String>,
+    expires_unix_ms: Option<u64>,
 }
 
 /// An LLM request is held back by any waiting job that outranks it and could take one of the
@@ -566,6 +607,11 @@ fn declared_mib(held: &[Vram]) -> Mib {
 
 fn unix_secs(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn unix_millis(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// "since 18:40 (2h05m)": how long a lease has been held, in local time.
@@ -677,8 +723,9 @@ struct Actor {
     waiters: Vec<Waiter>,
     history: VecDeque<(SystemTime, String)>,
     next_seq: u64,
-    next_lease: u64,
-    boot: u64,
+    /// Unguessable lease ids issued here, kept briefly after release for re-adoption.
+    resume: HashMap<String, ResumeEntry>,
+    resume_file: Option<PathBuf>,
     /// Next time a waiting decision can change; collected during a pass.
     deadline: Option<Instant>,
 }
@@ -792,9 +839,8 @@ impl Actor {
             waiters: Vec::new(),
             history: VecDeque::new(),
             next_seq: 0,
-            next_lease: 1,
-            // Keeps lease ids unique across restarts.
-            boot: unix_secs(SystemTime::now()) & 0xFFFFF,
+            resume: HashMap::new(),
+            resume_file: None,
             deadline: None,
         }
     }
@@ -1082,6 +1128,11 @@ impl Actor {
                 self.exit_class(&class, &model);
             }
             Msg::Acquire { id, req, reply } => self.acquire(id, req, reply),
+            Msg::CheckResume(id, reply) => {
+                let _ = reply.send(self.check_resume(&id));
+            }
+            Msg::ResumeFile(path) => self.use_resume_file(path),
+            Msg::SeedResume { id, req } => self.seed_resume(&id, &req),
             Msg::Cancel(id) => self.cancel(id),
             Msg::Release(id) => self.release(&id),
             Msg::Denied(class, reply) => {
@@ -1269,40 +1320,274 @@ impl Actor {
         }
     }
 
-    fn acquire(&mut self, id: u64, req: LeaseRequest, reply: oneshot::Sender<Granted>) {
-        let prio = self.classes.job_prio(&req.class);
-        let target = self.resolve(&req.card);
-        if let Some(resume) = req.resume_id.clone().filter(|r| !r.is_empty()) {
-            let mut cards = target.fixed();
-            if cards.is_empty() {
-                cards = (0..self.cards.len())
-                    .filter(|&c| self.steer[c])
-                    .take(target.need())
-                    .collect();
+    fn resume_window(&self) -> Duration {
+        self.t.resume_grace.max(MIN_RESUME_WINDOW)
+    }
+
+    /// The cards a card selector names, for re-registering a persisted hold.
+    fn selector_cards(&self, sel: &CardSel) -> Vec<usize> {
+        let target = self.resolve(sel);
+        let mut cards = target.fixed();
+        if cards.is_empty() {
+            cards = (0..self.cards.len())
+                .filter(|&c| self.steer[c])
+                .take(target.need())
+                .collect();
+        }
+        if cards.is_empty() {
+            cards.push(0);
+        }
+        cards
+    }
+
+    /// The live (not expired) capability, or the reason it cannot be resumed.
+    fn find_resume(&mut self, id: &str) -> Result<ResumeEntry, ArbiterError> {
+        let now = Instant::now();
+        let expired = self
+            .resume
+            .get(id)
+            .is_some_and(|e| e.expires_at.is_some_and(|at| now >= at));
+        if expired {
+            self.resume.remove(id);
+        }
+        match self.resume.get(id) {
+            None => Err(ArbiterError::ResumeUnknown),
+            Some(e) if e.revoked => Err(ArbiterError::ResumeRevoked(id.to_owned())),
+            Some(e) => Ok(e.clone()),
+        }
+    }
+
+    fn resume_active(&self, id: &str) -> bool {
+        self.leases.iter().any(|l| l.id == id)
+            || self.waiters.iter().any(|w| w.resume_id() == Some(id))
+    }
+
+    fn check_resume(&mut self, id: &str) -> Result<(), ArbiterError> {
+        self.find_resume(id)?;
+        if self.resume_active(id) {
+            return Err(ArbiterError::LeaseAlreadyActive(id.to_owned()));
+        }
+        Ok(())
+    }
+
+    fn release_resume(&mut self, id: &str) {
+        let until = Instant::now() + self.resume_window();
+        if let Some(e) = self.resume.get_mut(id) {
+            if !e.revoked {
+                e.expires_at = Some(until);
             }
-            if cards.is_empty() {
-                cards.push(0);
+        }
+    }
+
+    fn revoke_resume(&mut self, id: &str) {
+        let until = Instant::now() + self.resume_window();
+        if let Some(e) = self.resume.get_mut(id) {
+            e.revoked = true;
+            e.expires_at = Some(until);
+        }
+    }
+
+    fn use_resume_file(&mut self, path: PathBuf) {
+        self.resume_file = Some(path.clone());
+        self.load_resumes(&path);
+    }
+
+    fn load_resumes(&mut self, path: &Path) {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let list: Vec<SavedResume> = match serde_json::from_str(&text) {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!("resume: ignoring {}: {e}", path.display());
+                return;
             }
-            let lease = LeaseRec::new(resume.clone(), None, &req.class, prio, &req, cards);
-            let on = self.on_set(&lease.0.cards);
-            if lease
-                .0
+        };
+        let now = Instant::now();
+        let now_unix = unix_millis(SystemTime::now());
+        let window = self.resume_window();
+        for saved in list {
+            let Some(cards) = saved
                 .cards
                 .iter()
-                .any(|&c| matches!(self.cards[c].state, State::Llm { .. }))
-            {
-                let kind = self.backend.kind();
-                self.warn(format!(
-                    "lease {resume} resumed while {kind} holds the card"
-                ));
+                .map(|n| self.index(n))
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            if cards.is_empty() {
+                continue;
             }
-            self.event(format!(
-                "resume lease {resume} {}/{}{on}",
-                req.class, req.name
-            ));
-            self.install(lease, reply);
+            let expires_at = match saved.expires_unix_ms {
+                Some(ms) if ms <= now_unix => continue,
+                Some(ms) => {
+                    let left = Duration::from_millis(ms - now_unix).min(window);
+                    Some(now + left)
+                }
+                // Active when the previous process stopped: give it a fresh post-restart window.
+                None => Some(now + window),
+            };
+            self.resume.insert(
+                saved.id,
+                ResumeEntry {
+                    class: saved.class,
+                    name: saved.name,
+                    vram: match saved.vram_mib {
+                        Some(m) => Vram::Mib(m),
+                        None => Vram::WholeCard,
+                    },
+                    yieldable: saved.yieldable,
+                    pid: saved.pid,
+                    cards,
+                    expires_at,
+                    revoked: false,
+                },
+            );
+        }
+        self.save_resumes();
+    }
+
+    fn save_resumes(&mut self) {
+        let now = Instant::now();
+        self.resume
+            .retain(|_, e| e.expires_at.map_or(true, |at| now < at));
+        let Some(path) = self.resume_file.clone() else {
+            return;
+        };
+        let now_unix = unix_millis(SystemTime::now());
+        let mut list: Vec<SavedResume> = self
+            .resume
+            .iter()
+            .filter(|(_, e)| !e.revoked)
+            .map(|(id, e)| SavedResume {
+                id: id.clone(),
+                class: e.class.clone(),
+                name: e.name.clone(),
+                vram_mib: match e.vram {
+                    Vram::Mib(m) => Some(m),
+                    Vram::WholeCard => None,
+                },
+                yieldable: e.yieldable,
+                pid: e.pid,
+                cards: self.names(&e.cards),
+                expires_unix_ms: e.expires_at.map(|at| {
+                    let left = at.saturating_duration_since(now);
+                    now_unix + left.as_millis().min(u128::from(u64::MAX)) as u64
+                }),
+            })
+            .collect();
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        let write = || -> std::io::Result<()> {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let tmp = path.with_extension("tmp");
+            std::fs::write(&tmp, serde_json::to_vec_pretty(&list).unwrap_or_default())?;
+            std::fs::rename(&tmp, &path)
+        };
+        if let Err(e) = write() {
+            tracing::warn!("resume: cannot write {}: {e}", path.display());
+        }
+    }
+
+    fn seed_resume(&mut self, id: &str, req: &LeaseRequest) {
+        if self.resume.contains_key(id) {
             return;
         }
+        let cards = self.selector_cards(&req.card);
+        self.resume.insert(
+            id.to_owned(),
+            ResumeEntry {
+                class: req.class.clone(),
+                name: req.name.clone(),
+                vram: req.vram,
+                yieldable: req.yieldable,
+                pid: req.pid,
+                cards,
+                expires_at: Some(Instant::now() + self.resume_window()),
+                revoked: false,
+            },
+        );
+        self.save_resumes();
+    }
+
+    fn acquire_resume(
+        &mut self,
+        id: u64,
+        resume: String,
+        _req: LeaseRequest,
+        reply: oneshot::Sender<Result<Granted, ArbiterError>>,
+    ) {
+        let entry = match self.find_resume(&resume) {
+            Ok(e) => e,
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                return;
+            }
+        };
+        if self.resume_active(&resume) {
+            let _ = reply.send(Err(ArbiterError::LeaseAlreadyActive(resume)));
+            return;
+        }
+        if entry.cards.is_empty() {
+            let _ = reply.send(Err(ArbiterError::ResumeUnknown));
+            return;
+        }
+        if let Some(e) = self.resume.get_mut(&resume) {
+            e.expires_at = None;
+        }
+        let prio = self.classes.job_prio(&entry.class);
+        let target = match entry.cards.as_slice() {
+            [c] => Target::Card(*c),
+            cards => Target::Set(cards.to_vec()),
+        };
+        let seq = self.take_seq();
+        let on = if self.cards.len() > 1 {
+            format!(" on {}", self.target_name(&target))
+        } else {
+            String::new()
+        };
+        self.event(format!(
+            "resume lease {resume} {}/{}{on} vram={}",
+            entry.class, entry.name, entry.vram
+        ));
+        self.evict_for(&entry.class, &entry.name);
+        self.waiters.push(Waiter {
+            id,
+            seq,
+            prio,
+            class: entry.class,
+            name: entry.name,
+            since: SystemTime::now(),
+            note: String::new(),
+            held_at: None,
+            model_held: false,
+            overdue: false,
+            queued: Instant::now(),
+            target,
+            want: Want::Job {
+                vram: entry.vram,
+                yieldable: entry.yieldable,
+                pid: entry.pid,
+                reply,
+                resume_id: Some(resume),
+            },
+        });
+        self.save_resumes();
+    }
+
+    fn acquire(
+        &mut self,
+        id: u64,
+        req: LeaseRequest,
+        reply: oneshot::Sender<Result<Granted, ArbiterError>>,
+    ) {
+        if let Some(resume) = req.resume_id.clone().filter(|r| !r.is_empty()) {
+            self.acquire_resume(id, resume, req, reply);
+            return;
+        }
+        let prio = self.classes.job_prio(&req.class);
+        let target = self.resolve(&req.card);
         let seq = self.take_seq();
         let on = if self.cards.len() > 1 {
             format!(" on {}", self.target_name(&target))
@@ -1332,6 +1617,7 @@ impl Actor {
                 yieldable: req.yieldable,
                 pid: req.pid,
                 reply,
+                resume_id: None,
             },
         });
     }
@@ -1346,7 +1632,7 @@ impl Actor {
     fn install(
         &mut self,
         (lease, yield_rx): (LeaseRec, watch::Receiver<bool>),
-        reply: oneshot::Sender<Granted>,
+        reply: oneshot::Sender<Result<Granted, ArbiterError>>,
     ) {
         let mut lease = lease;
         let id = lease.id.clone();
@@ -1354,29 +1640,36 @@ impl Actor {
         lease.revoke_tx = Some(revoke_tx);
         let granted = Granted {
             id: id.clone(),
+            class: lease.class.clone(),
+            vram: lease.vram,
+            yieldable: lease.yieldable,
             cards: self.names(&lease.cards),
             env: self.lease_env(&lease.cards),
             yield_rx,
             revoke_rx,
         };
         self.leases.push(lease);
-        if reply.send(granted).is_err() {
+        if reply.send(Ok(granted)).is_err() {
             if let Some(i) = self.leases.iter().position(|l| l.id == id) {
                 let lease = self.leases.remove(i);
-                self.log_release(&lease);
+                self.after_release(lease, false);
             }
         }
     }
 
     fn cancel(&mut self, id: u64) {
         if let Some(i) = self.waiters.iter().position(|w| w.id == id) {
-            self.waiters.remove(i);
+            let w = self.waiters.remove(i);
+            if let Some(resume) = w.resume_id() {
+                self.release_resume(resume);
+                self.save_resumes();
+            }
             return;
         }
         if let Some(i) = self.leases.iter().position(|l| l.handle == Some(id)) {
             // Granted in the same breath as the client went away.
             let lease = self.leases.remove(i);
-            self.after_release(lease);
+            self.after_release(lease, false);
         } else if let Some(i) = self.recent_admits.iter().position(|a| a.0 == id) {
             if let Some((_, class, model)) = self.recent_admits.remove(i) {
                 self.exit_class(&class, &model);
@@ -1413,7 +1706,7 @@ impl Actor {
                 lease.id, lease.class, lease.name
             );
             self.event(msg.clone());
-            self.after_release(lease);
+            self.after_release(lease, true);
             return Ok(msg);
         }
         let queued: Vec<usize> = (0..self.waiters.len())
@@ -1422,6 +1715,10 @@ impl Actor {
         match queued.as_slice() {
             [i] => {
                 let w = self.waiters.remove(*i);
+                if let Some(resume) = w.resume_id() {
+                    self.revoke_resume(resume);
+                    self.save_resumes();
+                }
                 let msg = format!("cancelled queued {}/{} (gpuq release)", w.class, w.name);
                 self.event(msg.clone());
                 Ok(msg)
@@ -1485,7 +1782,7 @@ impl Actor {
                 "evict {} {}/{} for {class}/{name}",
                 lease.id, lease.class, lease.name
             ));
-            self.after_release(lease);
+            self.after_release(lease, true);
         }
     }
 
@@ -1523,7 +1820,7 @@ impl Actor {
     fn release(&mut self, id: &str) {
         if let Some(i) = self.leases.iter().position(|l| l.id == id) {
             let lease = self.leases.remove(i);
-            self.after_release(lease);
+            self.after_release(lease, false);
         }
     }
 
@@ -1538,9 +1835,14 @@ impl Actor {
         ));
     }
 
-    fn after_release(&mut self, lease: LeaseRec) {
+    fn after_release(&mut self, lease: LeaseRec, revoked: bool) {
         self.log_release(&lease);
         self.hook_for(&lease.class, &lease.name, &lease.id, false);
+        if revoked {
+            self.revoke_resume(&lease.id);
+        } else {
+            self.release_resume(&lease.id);
+        }
         for &c in &lease.cards {
             if !self.busy(c) {
                 let card = &mut self.cards[c];
@@ -1549,6 +1851,7 @@ impl Actor {
                 card.released_class = lease.class.clone();
             }
         }
+        self.save_resumes();
     }
 
     fn admit(&mut self, id: u64, class: &str, model: &str) {
@@ -2436,13 +2739,14 @@ impl Actor {
             yieldable,
             pid,
             reply,
+            resume_id,
         } = w.want
         else {
             return;
         };
         self.note_wait(&w.class, w.queued.elapsed());
-        let id = format!("L{:x}-{}", self.boot, self.next_lease);
-        self.next_lease += 1;
+        let resumed = resume_id.is_some();
+        let id = resume_id.unwrap_or_else(|| format!("L{}", Uuid::new_v4().simple()));
         let (yield_tx, yield_rx) = watch::channel(false);
         let lease = LeaseRec {
             id: id.clone(),
@@ -2459,13 +2763,35 @@ impl Actor {
             cards: cards.to_vec(),
         };
         let on = self.on_set(cards);
-        self.event(format!(
-            "grant {id} {}/{}{on} vram={vram} after {:.0}s",
-            w.class,
-            w.name,
-            age_s(w.since)
-        ));
-        self.hook_for(&w.class, &w.name, &id, true);
+        let entry = ResumeEntry {
+            class: w.class.clone(),
+            name: w.name.clone(),
+            vram,
+            yieldable,
+            pid,
+            cards: cards.to_vec(),
+            expires_at: None,
+            revoked: false,
+        };
+        if resumed {
+            self.event(format!(
+                "resume lease {id} {}/{}{on} vram={vram} after {:.0}s",
+                w.class,
+                w.name,
+                age_s(w.since)
+            ));
+            self.resume.insert(id.clone(), entry);
+        } else {
+            self.event(format!(
+                "grant {id} {}/{}{on} vram={vram} after {:.0}s",
+                w.class,
+                w.name,
+                age_s(w.since)
+            ));
+            self.hook_for(&w.class, &w.name, &id, true);
+            self.resume.insert(id.clone(), entry);
+        }
+        self.save_resumes();
         self.install((lease, yield_rx), reply);
     }
 
@@ -2685,35 +3011,6 @@ fn hold_note(b: &HeldBehind) -> String {
     }
 }
 
-impl LeaseRec {
-    /// A lease adopted without queueing; the receiver goes to the owner.
-    fn new(
-        id: String,
-        handle: Option<u64>,
-        class: &str,
-        prio: u32,
-        req: &LeaseRequest,
-        cards: Vec<usize>,
-    ) -> (Self, watch::Receiver<bool>) {
-        let (yield_tx, yield_rx) = watch::channel(false);
-        let lease = LeaseRec {
-            id,
-            handle,
-            class: class.to_owned(),
-            prio,
-            name: req.name.clone(),
-            vram: req.vram,
-            yieldable: req.yieldable,
-            yield_tx,
-            revoke_tx: None,
-            since: SystemTime::now(),
-            pid: req.pid,
-            cards,
-        };
-        (lease, yield_rx)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2797,6 +3094,7 @@ mod tests {
                 yieldable: false,
                 pid: None,
                 reply: oneshot::channel().0,
+                resume_id: None,
             }
         } else {
             Want::Llm {

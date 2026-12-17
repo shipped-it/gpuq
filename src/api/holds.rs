@@ -239,6 +239,7 @@ impl Holds {
             };
             tracing::info!("hold {} ({}) taken up again", h.owner, h.class);
             let since = h.since;
+            arbiter.seed_resume(&req);
             if self.start(arbiter.clone(), req, h.pid).is_ok() {
                 if let Some(e) = self.inner.lock().expect("holds lock").get_mut(&h.owner) {
                     e.info.since = since;
