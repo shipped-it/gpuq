@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 Martin Dolez
+// Copyright (C) 2026 spunwave
 
 //! Generates the man pages under `man/` and the shell completions under `completions/`
 //! from the clap definitions.
@@ -49,7 +49,10 @@ fn generate() -> std::io::Result<BTreeMap<PathBuf, Vec<u8>>> {
     let mut files = BTreeMap::new();
     let mut cmd = gpuq::cli::command();
     cmd.build();
-    let version = cmd.get_version().unwrap_or_default().to_owned();
+    // The release version alone: with the `(commit)` suffix of `gpuq --version`, every
+    // commit would leave the committed pages out of date.
+    let version = cmd.get_version().unwrap_or_default();
+    let version = version.split(" (").next().unwrap_or(version);
     let source = format!("gpuq {version}");
 
     files.insert(
