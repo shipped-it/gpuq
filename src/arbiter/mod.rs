@@ -541,8 +541,10 @@ pub struct LeaseRequest {
     pub yieldable: bool,
     pub name: String,
     pub pid: Option<u32>,
-    /// Re-adopt a lease by its unguessable id, within the short resume window.
+    /// Re-adopt this lease, within the short resume window...
     pub resume_id: Option<String>,
+    /// ...proving it with the secret its `granted` event carried.
+    pub resume_token: Option<String>,
     pub card: CardSel,
 }
 
@@ -714,10 +716,11 @@ enum Msg {
         req: LeaseRequest,
         reply: oneshot::Sender<Result<Granted, ArbiterError>>,
     },
-    /// Whether a `resume_id` is known, unexpired and not already in use.
-    CheckResume(String, oneshot::Sender<Result<(), ArbiterError>>),
-    /// Persist resume capabilities here so a restart can take them up again.
-    ResumeFile(PathBuf),
+    /// Whether a request's `resume_id` and `resume_token` are known, unexpired and not
+    /// already in use.
+    CheckResume(Box<LeaseRequest>, oneshot::Sender<Result<(), ArbiterError>>),
+    /// Persist resume secrets here so a restart can take them up again; None: no state dir.
+    ResumeFile(Option<PathBuf>),
     /// Re-register a hold's lease id from the daemon's own state file after a restart.
     SeedResume {
         id: String,
@@ -742,6 +745,7 @@ enum Msg {
 #[derive(Debug)]
 struct Granted {
     id: String,
+    resume_token: String,
     class: String,
     vram: Vram,
     yieldable: bool,
@@ -935,16 +939,19 @@ impl Handle {
         }
     }
 
-    /// Refuse a `resume_id` that was never issued, has expired, was revoked or is already in
-    /// use. Busy cards are not an error: the resumed lease waits in the queue like any other.
-    pub async fn check_resume(&self, resume_id: &str) -> Result<(), ArbiterError> {
+    /// Refuse a `resume_id` that was never issued (or comes without its `resume_token`), has
+    /// expired, was revoked or is already in use. Busy cards are not an error: the resumed
+    /// lease waits in the queue like any other.
+    pub async fn check_resume(&self, req: &LeaseRequest) -> Result<(), ArbiterError> {
         let (reply, rx) = oneshot::channel();
-        self.send(Msg::CheckResume(resume_id.to_owned(), reply))?;
+        self.send(Msg::CheckResume(Box::new(req.clone()), reply))?;
         rx.await.map_err(|_| ArbiterError::Closed)?
     }
 
-    /// Keep resume capabilities in `path` so clients can re-adopt leases after a restart.
-    pub fn set_resume_file(&self, path: PathBuf) {
+    /// Keep resume secrets in `path` so clients can re-adopt leases after a restart. With
+    /// `None` (no state dir), resumes of leases it does not know are taken on trust for one
+    /// resume window from now, as gpuq did before resume secrets.
+    pub fn set_resume_file(&self, path: Option<PathBuf>) {
         let _ = self.send(Msg::ResumeFile(path));
     }
 
@@ -975,6 +982,7 @@ impl Handle {
         cancel.disarm();
         Ok(Lease {
             id: granted.id,
+            resume_token: granted.resume_token,
             card: granted.cards.join(","),
             cards: granted.cards,
             env: granted.env,
@@ -1058,6 +1066,7 @@ impl Drop for LlmGuard {
 #[must_use = "the lease is released as soon as it is dropped"]
 pub struct Lease {
     id: String,
+    resume_token: String,
     card: String,
     cards: Vec<String>,
     env: Vec<(String, String)>,
@@ -1080,6 +1089,12 @@ impl Lease {
 
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// The secret that re-adopts this lease with `resume_id`. Give it to the lease's client
+    /// only: unlike the id, it is shown nowhere else.
+    pub fn resume_token(&self) -> &str {
+        &self.resume_token
     }
 
     pub fn class(&self) -> &str {

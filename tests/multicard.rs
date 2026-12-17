@@ -274,10 +274,11 @@ async fn resumed_lease_is_adopted_on_the_named_card() {
     let first = rig.lease_on(named(1), "batch", 1000, false, "job").await;
     let id = first.id().to_owned();
     assert_eq!(first.card(), "gpu1");
-    drop(first);
-    rig.wait_for(|st, _| st.leases.is_empty()).await;
     let mut req = request_on(named(1), "batch", Vram::Mib(1000), false, "job");
     req.resume_id = Some(id.clone());
+    req.resume_token = Some(first.resume_token().to_owned());
+    drop(first);
+    rig.wait_for(|st, _| st.leases.is_empty()).await;
     let lease = timeout(secs(1.0), rig.handle.acquire(req))
         .await
         .unwrap()

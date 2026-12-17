@@ -147,6 +147,8 @@ struct Session {
     addr: String,
     body: Value,
     id: String,
+    /// The secret that proves this lease is ours when re-adopting it.
+    resume_token: Option<String>,
     /// The yield signal gpuq announced with the grant.
     yield_signal: Option<String>,
     /// The cards the lease is on, and the environment that points a program at them.
@@ -180,7 +182,7 @@ impl Session {
         loop {
             tokio::select! {
                 ev = stream.next() => match ev {
-                    Ok(Some(Event::Granted(Grant { id, yield_signal, card, cards, env }))) => {
+                    Ok(Some(Event::Granted(Grant { id, resume_token, yield_signal, card, cards, env }))) => {
                         if told {
                             say(&format!("granted {id} after {:.0}s", t0.elapsed().as_secs_f64()));
                         }
@@ -188,6 +190,7 @@ impl Session {
                             addr: addr.to_owned(),
                             body,
                             id,
+                            resume_token,
                             yield_signal,
                             card,
                             cards,
@@ -245,6 +248,9 @@ impl Session {
     async fn readopt(&self) -> Readopt {
         let mut body = self.body.clone();
         body["resume_id"] = json!(self.id);
+        if let Some(t) = &self.resume_token {
+            body["resume_token"] = json!(t);
+        }
         // Adopt on the cards that were granted, not on "any".
         if let Some(obj) = body.as_object_mut() {
             if self.cards.len() > 1 {
@@ -268,10 +274,8 @@ impl Session {
                         _ => break,
                     }
                 },
-                Err(ClientError::Refused(m))
-                    if m.contains("revoked") || m.contains("unknown or expired") =>
-                {
-                    say("lease can no longer be re-adopted");
+                Err(ClientError::ResumeGone(m)) => {
+                    say(&format!("lease can no longer be re-adopted: {m}"));
                     return Readopt::Gone;
                 }
                 Err(_) => {}

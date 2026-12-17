@@ -532,6 +532,9 @@ struct LeaseRec {
 /// A capability issued on grant, kept briefly after the lease ends so its client can re-adopt.
 #[derive(Clone, Debug)]
 struct ResumeEntry {
+    /// The secret its client proves it owns the lease with. Only the `granted` event carries
+    /// it; the lease id is public (status, history).
+    token: String,
     class: String,
     name: String,
     vram: Vram,
@@ -547,6 +550,7 @@ struct ResumeEntry {
 #[derive(Serialize, Deserialize)]
 struct SavedResume {
     id: String,
+    token: String,
     class: String,
     name: String,
     vram_mib: Option<Mib>,
@@ -607,6 +611,41 @@ fn declared_mib(held: &[Vram]) -> Mib {
 
 fn unix_secs(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// A fresh resume secret: 128 random bits.
+fn new_secret() -> String {
+    Uuid::new_v4().simple().to_string()
+}
+
+/// Compare secrets without leaking where they differ through timing.
+fn same_secret(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |diff, (x, y)| diff | (x ^ y))
+            == 0
+}
+
+/// Write `data` to `path` readable by its owner only: it holds resume secrets.
+fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        f.write_all(data)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, data)
+    }
 }
 
 fn unix_millis(t: SystemTime) -> u64 {
@@ -723,9 +762,15 @@ struct Actor {
     waiters: Vec<Waiter>,
     history: VecDeque<(SystemTime, String)>,
     next_seq: u64,
-    /// Unguessable lease ids issued here, kept briefly after release for re-adoption.
+    next_lease: u64,
+    boot: u64,
+    /// Lease ids issued here with their resume secrets, kept briefly after release for
+    /// re-adoption.
     resume: HashMap<String, ResumeEntry>,
     resume_file: Option<PathBuf>,
+    /// Without a state dir to keep resume secrets across a restart: until then, a resume of
+    /// an unknown lease is taken on trust, as before secrets existed.
+    trust_unknown_until: Option<Instant>,
     /// Next time a waiting decision can change; collected during a pass.
     deadline: Option<Instant>,
 }
@@ -839,8 +884,12 @@ impl Actor {
             waiters: Vec::new(),
             history: VecDeque::new(),
             next_seq: 0,
+            next_lease: 1,
+            // Keeps lease ids unique across restarts.
+            boot: unix_secs(SystemTime::now()) & 0xFFFFF,
             resume: HashMap::new(),
             resume_file: None,
+            trust_unknown_until: None,
             deadline: None,
         }
     }
@@ -1128,8 +1177,9 @@ impl Actor {
                 self.exit_class(&class, &model);
             }
             Msg::Acquire { id, req, reply } => self.acquire(id, req, reply),
-            Msg::CheckResume(id, reply) => {
-                let _ = reply.send(self.check_resume(&id));
+            Msg::CheckResume(req, reply) => {
+                let id = req.resume_id.clone().unwrap_or_default();
+                let _ = reply.send(self.check_resume(&id, &req));
             }
             Msg::ResumeFile(path) => self.use_resume_file(path),
             Msg::SeedResume { id, req } => self.seed_resume(&id, &req),
@@ -1340,8 +1390,9 @@ impl Actor {
         cards
     }
 
-    /// The live (not expired) capability, or the reason it cannot be resumed.
-    fn find_resume(&mut self, id: &str) -> Result<ResumeEntry, ArbiterError> {
+    /// The live (not expired) capability for `id`, if `token` is its secret; else the reason
+    /// it cannot be resumed. A wrong token reads as an unknown id.
+    fn find_resume(&mut self, id: &str, token: Option<&str>) -> Result<ResumeEntry, ArbiterError> {
         let now = Instant::now();
         let expired = self
             .resume
@@ -1350,10 +1401,41 @@ impl Actor {
         if expired {
             self.resume.remove(id);
         }
-        match self.resume.get(id) {
+        let entry = self
+            .resume
+            .get(id)
+            .filter(|e| token.is_some_and(|t| same_secret(t, &e.token)));
+        match entry {
             None => Err(ArbiterError::ResumeUnknown),
             Some(e) if e.revoked => Err(ArbiterError::ResumeRevoked(id.to_owned())),
             Some(e) => Ok(e.clone()),
+        }
+    }
+
+    /// What `req` (with a `resume_id`) re-adopts: a verified capability, or, while unknown
+    /// resumes are trusted (no state dir, just after a restart), a new one built from `req`.
+    fn resume_entry(&mut self, id: &str, req: &LeaseRequest) -> Result<ResumeEntry, ArbiterError> {
+        let token = req.resume_token.as_deref().filter(|t| !t.is_empty());
+        match self.find_resume(id, token) {
+            Err(ArbiterError::ResumeUnknown)
+                if !self.resume.contains_key(id)
+                    && self
+                        .trust_unknown_until
+                        .is_some_and(|until| Instant::now() < until) =>
+            {
+                Ok(ResumeEntry {
+                    token: token.map_or_else(new_secret, str::to_owned),
+                    class: req.class.clone(),
+                    name: req.name.clone(),
+                    vram: req.vram,
+                    yieldable: req.yieldable,
+                    pid: req.pid,
+                    cards: self.selector_cards(&req.card),
+                    expires_at: None,
+                    revoked: false,
+                })
+            }
+            r => r,
         }
     }
 
@@ -1362,8 +1444,8 @@ impl Actor {
             || self.waiters.iter().any(|w| w.resume_id() == Some(id))
     }
 
-    fn check_resume(&mut self, id: &str) -> Result<(), ArbiterError> {
-        self.find_resume(id)?;
+    fn check_resume(&mut self, id: &str, req: &LeaseRequest) -> Result<(), ArbiterError> {
+        self.resume_entry(id, req)?;
         if self.resume_active(id) {
             return Err(ArbiterError::LeaseAlreadyActive(id.to_owned()));
         }
@@ -1387,9 +1469,16 @@ impl Actor {
         }
     }
 
-    fn use_resume_file(&mut self, path: PathBuf) {
-        self.resume_file = Some(path.clone());
-        self.load_resumes(&path);
+    /// Keep resume secrets in `path` across restarts; with no path (no state dir), trust
+    /// resumes of unknown leases for one resume window from now instead.
+    fn use_resume_file(&mut self, path: Option<PathBuf>) {
+        match path {
+            Some(path) => {
+                self.resume_file = Some(path.clone());
+                self.load_resumes(&path);
+            }
+            None => self.trust_unknown_until = Some(Instant::now() + self.resume_window()),
+        }
     }
 
     fn load_resumes(&mut self, path: &Path) {
@@ -1427,9 +1516,13 @@ impl Actor {
                 // Active when the previous process stopped: give it a fresh post-restart window.
                 None => Some(now + window),
             };
+            if saved.token.is_empty() {
+                continue;
+            }
             self.resume.insert(
                 saved.id,
                 ResumeEntry {
+                    token: saved.token,
                     class: saved.class,
                     name: saved.name,
                     vram: match saved.vram_mib {
@@ -1461,6 +1554,7 @@ impl Actor {
             .filter(|(_, e)| !e.revoked)
             .map(|(id, e)| SavedResume {
                 id: id.clone(),
+                token: e.token.clone(),
                 class: e.class.clone(),
                 name: e.name.clone(),
                 vram_mib: match e.vram {
@@ -1482,7 +1576,7 @@ impl Actor {
                 std::fs::create_dir_all(dir)?;
             }
             let tmp = path.with_extension("tmp");
-            std::fs::write(&tmp, serde_json::to_vec_pretty(&list).unwrap_or_default())?;
+            write_private(&tmp, &serde_json::to_vec_pretty(&list).unwrap_or_default())?;
             std::fs::rename(&tmp, &path)
         };
         if let Err(e) = write() {
@@ -1490,14 +1584,21 @@ impl Actor {
         }
     }
 
+    /// A hold the daemon kept across a restart takes its lease up again with `req`'s secret.
     fn seed_resume(&mut self, id: &str, req: &LeaseRequest) {
-        if self.resume.contains_key(id) {
+        let Some(token) = req.resume_token.clone().filter(|t| !t.is_empty()) else {
+            return;
+        };
+        if let Some(e) = self.resume.get_mut(id) {
+            e.token = token;
+            self.save_resumes();
             return;
         }
         let cards = self.selector_cards(&req.card);
         self.resume.insert(
             id.to_owned(),
             ResumeEntry {
+                token,
                 class: req.class.clone(),
                 name: req.name.clone(),
                 vram: req.vram,
@@ -1515,10 +1616,10 @@ impl Actor {
         &mut self,
         id: u64,
         resume: String,
-        _req: LeaseRequest,
+        req: LeaseRequest,
         reply: oneshot::Sender<Result<Granted, ArbiterError>>,
     ) {
-        let entry = match self.find_resume(&resume) {
+        let entry = match self.resume_entry(&resume, &req) {
             Ok(e) => e,
             Err(e) => {
                 let _ = reply.send(Err(e));
@@ -1533,9 +1634,18 @@ impl Actor {
             let _ = reply.send(Err(ArbiterError::ResumeUnknown));
             return;
         }
-        if let Some(e) = self.resume.get_mut(&resume) {
-            e.expires_at = None;
+        if !self.resume.contains_key(&resume) {
+            self.warn(format!(
+                "resume of unknown lease {resume} taken on trust: no state dir to check it against"
+            ));
         }
+        self.resume.insert(
+            resume.clone(),
+            ResumeEntry {
+                expires_at: None,
+                ..entry.clone()
+            },
+        );
         let prio = self.classes.job_prio(&entry.class);
         let target = match entry.cards.as_slice() {
             [c] => Target::Card(*c),
@@ -1632,6 +1742,7 @@ impl Actor {
     fn install(
         &mut self,
         (lease, yield_rx): (LeaseRec, watch::Receiver<bool>),
+        resume_token: String,
         reply: oneshot::Sender<Result<Granted, ArbiterError>>,
     ) {
         let mut lease = lease;
@@ -1640,6 +1751,7 @@ impl Actor {
         lease.revoke_tx = Some(revoke_tx);
         let granted = Granted {
             id: id.clone(),
+            resume_token,
             class: lease.class.clone(),
             vram: lease.vram,
             yieldable: lease.yieldable,
@@ -2746,7 +2858,12 @@ impl Actor {
         };
         self.note_wait(&w.class, w.queued.elapsed());
         let resumed = resume_id.is_some();
-        let id = resume_id.unwrap_or_else(|| format!("L{}", Uuid::new_v4().simple()));
+        let id = resume_id.unwrap_or_else(|| self.new_lease_id());
+        // A resumed lease keeps its secret: the client already has it.
+        let token = match self.resume.get(&id) {
+            Some(e) if resumed => e.token.clone(),
+            _ => new_secret(),
+        };
         let (yield_tx, yield_rx) = watch::channel(false);
         let lease = LeaseRec {
             id: id.clone(),
@@ -2764,6 +2881,7 @@ impl Actor {
         };
         let on = self.on_set(cards);
         let entry = ResumeEntry {
+            token: token.clone(),
             class: w.class.clone(),
             name: w.name.clone(),
             vram,
@@ -2792,7 +2910,18 @@ impl Actor {
             self.resume.insert(id.clone(), entry);
         }
         self.save_resumes();
-        self.install((lease, yield_rx), reply);
+        self.install((lease, yield_rx), token, reply);
+    }
+
+    /// A short lease id for status and `gpuq release`; not a secret.
+    fn new_lease_id(&mut self) -> String {
+        loop {
+            let id = format!("L{:x}-{}", self.boot, self.next_lease);
+            self.next_lease += 1;
+            if !self.resume.contains_key(&id) {
+                return id;
+            }
+        }
     }
 
     // -------------------------------------------------------------- card hand-over

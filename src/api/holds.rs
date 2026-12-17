@@ -235,6 +235,12 @@ impl Holds {
                 name: h.owner.clone(),
                 pid: h.pid,
                 resume_id: h.lease.clone(),
+                // A fresh secret for the lease the hold takes up again, registered just below:
+                // the holds file shows in status, so it never holds one.
+                resume_token: h
+                    .lease
+                    .as_ref()
+                    .map(|_| uuid::Uuid::new_v4().simple().to_string()),
                 card,
             };
             tracing::info!("hold {} ({}) taken up again", h.owner, h.class);
