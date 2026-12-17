@@ -675,6 +675,181 @@ async fn get_status_and_healthz_need_no_token() {
     }
 }
 
+/// GET `path` on `api` with `Host: host` and maybe a token; the status.
+async fn get_as(api: &TestApi, path: &str, host: &str, token: Option<&str>) -> u16 {
+    let mut req = client().get(api.url(path)).header("Host", host);
+    if let Some(t) = token {
+        req = req.header("Authorization", format!("Bearer {t}"));
+    }
+    req.send().await.unwrap().status().as_u16()
+}
+
+/// POST an empty release with `Host: host` and the right token; the status.
+async fn release_as(api: &TestApi, host: &str) -> u16 {
+    client()
+        .post(api.url("/release"))
+        .header("Host", host)
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Content-Type", "application/json")
+        .body(json!({"id": "nothing"}).to_string())
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+#[tokio::test]
+async fn get_routes_check_the_host_header() {
+    let api = api().await;
+    let port = api.addr.port();
+    for host in [
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        format!("[::1]:{port}"),
+    ] {
+        assert_eq!(get_as(&api, "/status", &host, None).await, 200, "{host}");
+    }
+    // A page whose name was rebound to 127.0.0.1 still sends its own name.
+    for path in ["/status", "/procs"] {
+        assert_eq!(
+            get_as(&api, path, "evil.example", None).await,
+            403,
+            "{path}"
+        );
+    }
+    // Health checks stay open.
+    assert_eq!(get_as(&api, "/healthz", "evil.example", None).await, 200);
+}
+
+#[tokio::test]
+async fn ipv6_loopback_bind_accepts_loopback_names_only() {
+    let api = TestApi::start_bound(PING, "::1").await;
+    let port = api.addr.port();
+    assert_eq!(
+        get_as(&api, "/status", &format!("[::1]:{port}"), None).await,
+        200
+    );
+    assert_eq!(
+        get_as(&api, "/status", &format!("localhost:{port}"), None).await,
+        200
+    );
+    assert_eq!(
+        get_as(&api, "/status", &format!("[::2]:{port}"), None).await,
+        403
+    );
+    assert_eq!(get_as(&api, "/status", "[::1", None).await, 403);
+    assert_eq!(release_as(&api, &format!("[::1]:{port}")).await, 404);
+}
+
+#[tokio::test]
+async fn wildcard_bind_needs_the_token_on_reads() {
+    for bind in ["0.0.0.0", "::", "[::]"] {
+        let api = TestApi::start_bound(PING, bind).await;
+        // Any name reaches it, but only with the token, reads included.
+        for path in ["/status", "/procs"] {
+            assert_eq!(
+                get_as(&api, path, "gpu-box.lan", None).await,
+                401,
+                "{bind} {path}"
+            );
+            assert_eq!(
+                get_as(&api, path, "gpu-box.lan", Some("wrong")).await,
+                401,
+                "{bind} {path}"
+            );
+            assert_eq!(
+                get_as(&api, path, "gpu-box.lan", Some(TOKEN)).await,
+                200,
+                "{bind} {path}"
+            );
+        }
+        assert_eq!(get_as(&api, "/healthz", "gpu-box.lan", None).await, 200);
+        assert_eq!(release_as(&api, "gpu-box.lan:9390").await, 404, "{bind}");
+    }
+}
+
+#[tokio::test]
+async fn specific_ip_bind_wants_that_ip_in_host() {
+    let api = TestApi::start_bound(PING, "192.0.2.7").await;
+    assert_eq!(
+        get_as(&api, "/status", "192.0.2.7:9390", Some(TOKEN)).await,
+        200
+    );
+    assert_eq!(get_as(&api, "/status", "192.0.2.7:9390", None).await, 401);
+    assert_eq!(
+        get_as(&api, "/status", "192.0.2.8:9390", Some(TOKEN)).await,
+        403
+    );
+    assert_eq!(
+        get_as(&api, "/status", "127.0.0.1:9390", Some(TOKEN)).await,
+        403
+    );
+    assert_eq!(release_as(&api, "192.0.2.7").await, 404);
+    assert_eq!(release_as(&api, "localhost").await, 403);
+    let api = TestApi::start_bound(PING, "2001:db8::7").await;
+    assert_eq!(
+        get_as(&api, "/status", "[2001:db8:0::7]:9390", Some(TOKEN)).await,
+        200
+    );
+    assert_eq!(
+        get_as(&api, "/status", "[2001:db8::8]:9390", Some(TOKEN)).await,
+        403
+    );
+}
+
+#[tokio::test]
+async fn duplicate_origin_host_or_authorization_headers_are_refused() {
+    let api = api().await;
+    let same = format!("http://{}", api.addr);
+    let post = || {
+        client()
+            .post(api.url("/release"))
+            .header("Content-Type", "application/json")
+            .body(json!({"id": "nothing"}).to_string())
+    };
+    let r = post()
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Origin", &same)
+        .header("Origin", "http://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    let r = post()
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Origin", &same)
+        .header("Origin", &same)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    let r = post()
+        .header("Authorization", "Bearer wrong")
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    // A token with the right prefix or in the wrong scheme is no token.
+    for auth in [
+        format!("Bearer {TOKEN}x"),
+        format!("Bearer {}", &TOKEN[..TOKEN.len() - 1]),
+        format!("Basic {TOKEN}"),
+        TOKEN.to_owned(),
+    ] {
+        let r = post().header("Authorization", &auth).send().await.unwrap();
+        assert_eq!(r.status(), 401, "{auth}");
+    }
+    // The right token in any case of the scheme name.
+    let r = post()
+        .header("Authorization", format!("bearer {TOKEN}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+}
+
 #[tokio::test]
 async fn procs_attributes_processes_to_leases() {
     let api = api().await;

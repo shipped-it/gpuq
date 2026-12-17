@@ -67,6 +67,17 @@ fn api_token_and_loopback_binding_are_validated() {
     }
     assert!(err_text("[api]\ntoken = \"has space\"\n").contains("api.token"));
     assert!(err_text("[api]\ntoken = \"\"\n").contains("api.token"));
+    // A token file counts as a token; it must be absolute and excludes `token`.
+    let cfg = parse("[api]\nhost = \"0.0.0.0\"\ntoken_file = \"/etc/gpuq/api-token\"\n").unwrap();
+    assert_eq!(
+        cfg.api.token_file.as_deref(),
+        Some(std::path::Path::new("/etc/gpuq/api-token"))
+    );
+    assert!(err_text("[api]\ntoken_file = \"api-token\"\n").contains("absolute"));
+    assert!(
+        err_text("[api]\ntoken = \"a\"\ntoken_file = \"/etc/gpuq/api-token\"\n")
+            .contains("exclusive")
+    );
 }
 
 #[test]

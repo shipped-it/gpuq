@@ -10,23 +10,24 @@ There is no release call and nothing to clean up.
 
 ## Authentication
 
-Read-only `GET` routes (`/status`, `/healthz`, `/procs`, `/desktop`) stay open on loopback.
-Every mutating route (`POST /lease`, `/release`, `/hold`, `/reload`, `/desktop/release`,
-`/desktop/restore`) requires:
+Every route but `/healthz` refuses (`403`) a `Host` header that does not name the daemon: on
+loopback any loopback name or address, on a specific address that address, on a wildcard bind
+any name. Read-only `GET` routes (`/status`, `/procs`, `/desktop`) need nothing more on
+loopback; on a non-loopback bind they need the token too. Every mutating route
+(`POST /lease`, `/release`, `/hold`, `/reload`, `/desktop/release`, `/desktop/restore`)
+requires:
 
-- `Authorization: Bearer <token>`. The token is `[api] token` from the daemon config, or
-  `GPUQ_TOKEN`; when neither is set on loopback the daemon generates one. The daemon writes
-  the effective token to `$XDG_STATE_HOME/gpuq/api-token` (else
-  `~/.local/state/gpuq/api-token`, mode `0600`). The `gpuq` CLI and `gpuq top` read
-  `GPUQ_TOKEN`, then that file, then `[api].token` from the default config paths
-  automatically.
-- `Content-Type: application/json` (a charset parameter is allowed).
-- A loopback `Host` header matching the daemon binding, and, when `Origin` is present,
-  `Origin: http://<Host>` exactly. Cross-origin simple POSTs are refused before the body is
-  read.
+- `Authorization: Bearer <token>`. `docs/config.md` ("The API token") says where the daemon
+  takes it from; the `gpuq` CLI finds it the same way, so a client of the same user (or one
+  that can read `[api] token_file`) needs nothing. Other clients pass `GPUQ_TOKEN` or read
+  the token file.
+- `Content-Type: application/json` (a charset parameter is allowed), so no browser can send
+  one without a CORS preflight, which gpuq never answers.
+- No `Origin` header, or exactly `Origin: http://<Host>`.
 
-Missing or invalid tokens get `401`, bad `Host`/`Origin` gets `403`, and any other
-`Content-Type` gets `415`. `[api] host` may only be non-loopback when `token` is configured.
+A duplicated `Host`, `Origin` or `Authorization` header is refused. Missing or wrong tokens
+get `401`, a bad `Host` or `Origin` `403`, any other `Content-Type` `415`, all before the body
+is read.
 
 ## POST /lease
 
@@ -110,7 +111,7 @@ Unknown path: 404. Wrong method: 405. Arbiter stopped: 503.
 ## curl
 
 ```sh
-export GPUQ_TOKEN=...   # or let gpuq read its client token file
+export GPUQ_TOKEN=$(cat ~/.local/state/gpuq/api-token)   # or your [api] token_file
 
 # Wait for the card, hold it until Ctrl-C
 curl -N -X POST http://127.0.0.1:9390/lease \
@@ -128,8 +129,13 @@ curl -N -X POST http://127.0.0.1:9390/lease \
 # {"event":"granted","id":"L3f2a1-4","card":"gpu0,gpu1","cards":["gpu0","gpu1"],
 #  "env":{"CUDA_VISIBLE_DEVICES":"GPU-a,GPU-b"},"yield_signal":"SIGUSR1"}
 
-# GET routes need no token on loopback
+# Read-only routes need no token on loopback (add the header on a non-loopback bind)
 curl -s http://127.0.0.1:9390/status
+
+# End a lease or drop a queued job
+curl -s -X POST http://127.0.0.1:9390/release \
+  -H "Authorization: Bearer $GPUQ_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"id":"my-job"}'
 ```
 
 `-N` turns off curl's output buffering, so you see events as they happen.

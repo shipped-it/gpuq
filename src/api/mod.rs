@@ -10,8 +10,9 @@
 //! * `GET /desktop`, `POST /desktop/release`, `POST /desktop/restore`: the `[desktop]`
 //!   feature, when it is on. See `docs/desktop.md`.
 //!
-//! Mutating routes require `Authorization: Bearer <token>` and `Content-Type: application/json`,
-//! and reject unexpected `Host`/`Origin` headers. Read-only GET routes stay open on loopback.
+//! Every route but `/healthz` rejects a `Host` that does not name the daemon. Mutating routes
+//! require `Authorization: Bearer <token>` and `Content-Type: application/json`, and reject a
+//! foreign `Origin`. Read-only GET routes need the token only on a non-loopback bind.
 //!
 //! Each lease stream is driven by one task that owns the pending acquire and then the
 //! [`Lease`](crate::arbiter::Lease). The response body only holds the receiving end of a
@@ -89,6 +90,8 @@ pub struct Api {
     holds: Holds,
     token: Option<String>,
     bind_host: String,
+    /// `bind_host` is a loopback address: read-only routes need no token.
+    loopback: bool,
 }
 
 /// On-demand scan of the processes that use each card: `{card: [holder, ...]}` with the
@@ -117,6 +120,7 @@ impl Api {
             holds: Holds::default(),
             token: None,
             bind_host: "127.0.0.1".into(),
+            loopback: true,
         }
     }
 
@@ -128,9 +132,11 @@ impl Api {
         self
     }
 
-    /// The host this API binds to, used to validate the `Host` header on mutating routes.
+    /// The host this API binds to: requests must name it in `Host` (any name for a wildcard
+    /// bind), and a non-loopback one needs the token on read-only routes too.
     pub fn with_host(mut self, host: impl Into<String>) -> Self {
         self.bind_host = host.into();
+        self.loopback = is_loopback_name(bind_name(&self.bind_host));
         self
     }
 
@@ -214,20 +220,8 @@ impl Api {
     }
 
     async fn route(&self, req: Request<Incoming>) -> Response<RespBody> {
-        let mutating = req.method() == Method::POST
-            && matches!(
-                req.uri().path(),
-                "/lease"
-                    | "/release"
-                    | "/hold"
-                    | "/reload"
-                    | "/desktop/release"
-                    | "/desktop/restore"
-            );
-        if mutating {
-            if let Some(resp) = self.check_mutation(&req) {
-                return resp;
-            }
+        if let Some(resp) = self.check(&req) {
+            return resp;
         }
         match (req.method(), req.uri().path()) {
             (&Method::GET, "/status") => self.status().await,
@@ -266,9 +260,21 @@ impl Api {
         }
     }
 
-    /// Reject browser cross-origin/simple POSTs and unauthenticated mutations before any
-    /// request body is read. Read-only GET routes stay open on loopback.
-    fn check_mutation(&self, req: &Request<Incoming>) -> Option<Response<RespBody>> {
+    /// Refuse a request before its body is read:
+    ///
+    /// * a `Host` that does not name this daemon (403): a web page that rebinds its own name
+    ///   to 127.0.0.1 still sends that name;
+    /// * on mutating routes, an `Origin` other than `http://<Host>` (403), a missing or wrong
+    ///   token (401), a body that is not `application/json` (415, so no browser can send it
+    ///   without a CORS preflight, which gpuq never answers);
+    /// * on a non-loopback bind, every route but `/healthz` without the token (401).
+    ///
+    /// `/healthz` is always open, for health checks.
+    fn check(&self, req: &Request<Incoming>) -> Option<Response<RespBody>> {
+        let path = req.uri().path();
+        if path == "/healthz" {
+            return None;
+        }
         let Some((host, authority)) = request_host(req) else {
             return Some(json_resp(
                 StatusCode::FORBIDDEN,
@@ -280,6 +286,22 @@ impl Api {
                 StatusCode::FORBIDDEN,
                 json!({"error": "forbidden: unexpected Host header"}),
             ));
+        }
+        let mutating = req.method() == Method::POST
+            && matches!(
+                path,
+                "/lease"
+                    | "/release"
+                    | "/hold"
+                    | "/reload"
+                    | "/desktop/release"
+                    | "/desktop/restore"
+            );
+        if !mutating {
+            if !self.loopback && !self.authorized(req) {
+                return Some(unauthorized());
+            }
+            return None;
         }
         if !origin_allowed(req, &authority) {
             return Some(json_resp(
@@ -882,18 +904,29 @@ fn is_loopback_name(host: &str) -> bool {
             .unwrap_or(false)
 }
 
-fn host_allowed(bind_host: &str, host: &str) -> bool {
-    let bind = bind_host
+/// A bind address without the brackets of `[::1]`.
+fn bind_name(bind_host: &str) -> &str {
+    bind_host
         .trim()
         .trim_start_matches('[')
-        .trim_end_matches(']');
+        .trim_end_matches(']')
+}
+
+fn host_allowed(bind_host: &str, host: &str) -> bool {
+    let bind = bind_name(bind_host);
     if matches!(bind, "" | "*" | "0.0.0.0" | "::") {
         return true;
     }
     if is_loopback_name(bind) {
         return is_loopback_name(host);
     }
-    host.eq_ignore_ascii_case(bind)
+    match (
+        bind.parse::<std::net::IpAddr>(),
+        host.parse::<std::net::IpAddr>(),
+    ) {
+        (Ok(b), Ok(h)) => b == h,
+        _ => host.eq_ignore_ascii_case(bind),
+    }
 }
 
 fn origin_allowed(req: &Request<Incoming>, authority: &str) -> bool {

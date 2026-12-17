@@ -43,6 +43,8 @@ pub struct TestApi {
     pub ping: Duration,
     /// Announced with every grant, like the daemon's `[run] yield_signal`.
     pub yield_signal: Option<String>,
+    /// The `[api] host` the API believes it is bound to (it always listens on 127.0.0.1).
+    pub bind_host: Option<String>,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
 }
@@ -61,6 +63,7 @@ impl TestApi {
             addr,
             ping,
             yield_signal: Some(signal.to_owned()),
+            bind_host: None,
             stop: None,
             task: None,
         };
@@ -110,6 +113,25 @@ impl TestApi {
             addr,
             ping,
             yield_signal: None,
+            bind_host: None,
+            stop: None,
+            task: None,
+        };
+        t.serve(listener);
+        t
+    }
+
+    /// An API configured as bound to `host` (`[api] host`), still listening on 127.0.0.1.
+    pub async fn start_bound(ping: Duration, host: &str) -> TestApi {
+        let rig = Rig::start(|_| {}).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut t = TestApi {
+            rig,
+            addr,
+            ping,
+            yield_signal: None,
+            bind_host: Some(host.to_owned()),
             stop: None,
             task: None,
         };
@@ -130,6 +152,9 @@ impl TestApi {
             }));
         if let Some(sig) = &self.yield_signal {
             api = api.with_yield_signal(sig.clone());
+        }
+        if let Some(host) = &self.bind_host {
+            api = api.with_host(host.clone());
         }
         let (stop, rx) = oneshot::channel();
         self.stop = Some(stop);

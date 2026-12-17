@@ -11,6 +11,7 @@ mod class;
 mod desktop;
 mod immich;
 mod service;
+pub mod token;
 mod vram;
 
 use std::collections::{BTreeMap, HashSet};
@@ -157,9 +158,11 @@ impl Default for Gate {
 pub struct Api {
     pub host: String,
     pub port: u16,
-    /// Bearer token required by mutating API routes. Absent on loopback makes the daemon
-    /// generate one in the client token file; non-loopback binding requires it.
+    /// Bearer token for the API (see [`token`] for the order of the sources).
     pub token: Option<String>,
+    /// A file holding the token, created (mode 0640) by the daemon when missing, so the
+    /// users of its group can read it. Excludes `token`.
+    pub token_file: Option<PathBuf>,
     /// Keep per-class queue wait statistics and show them in `status` (off by default).
     pub wait_stats: bool,
     /// Prefix for the on-demand `/procs` scan of other users' processes, e.g.
@@ -180,11 +183,6 @@ impl Api {
     }
 }
 
-/// Where the daemon writes its API token for clients that do not set `GPUQ_TOKEN`.
-pub fn api_token_path() -> Option<PathBuf> {
-    Some(state_dir()?.join("gpuq/api-token"))
-}
-
 fn state_dir() -> Option<PathBuf> {
     let env = |k: &str| {
         std::env::var_os(k)
@@ -200,6 +198,7 @@ impl Default for Api {
             host: "127.0.0.1".into(),
             port: 9390,
             token: None,
+            token_file: None,
             wait_stats: false,
             procs_elevate: Vec::new(),
             holds_file: None,
@@ -595,17 +594,27 @@ impl Config {
         if self.api.port == 0 {
             p.push("api.port must be non-zero".into());
         }
-        let mut has_token = false;
-        match self.api.token.as_deref() {
-            Some(t) if !t.is_empty() && t.bytes().all(|b| b.is_ascii_graphic()) => {
-                has_token = true;
+        if let Some(t) = &self.api.token {
+            if !token::valid(t) {
+                p.push("api.token must be non-empty printable ASCII without spaces".into());
             }
-            Some(_) => p.push("api.token must be non-empty printable ASCII without spaces".into()),
-            None => {}
         }
+        match &self.api.token_file {
+            Some(_) if self.api.token.is_some() => {
+                p.push("api.token and api.token_file are exclusive; keep one".into());
+            }
+            Some(f) if !f.is_absolute() => {
+                p.push(format!(
+                    "api.token_file must be an absolute path, not {f:?}"
+                ));
+            }
+            _ => {}
+        }
+        let has_token = self.api.token.is_some() || self.api.token_file.is_some();
         if !is_loopback_host(&self.api.host) && !has_token {
             p.push(format!(
-                "api.host {:?} is not loopback; set api.token or bind to 127.0.0.1",
+                "api.host {:?} is not loopback; set api.token_file or api.token, or bind to \
+                 127.0.0.1",
                 self.api.host
             ));
         }

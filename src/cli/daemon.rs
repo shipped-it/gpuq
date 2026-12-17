@@ -327,54 +327,6 @@ async fn bind(what: &str, host: &str, port: u16) -> Result<TcpListener, String> 
     Ok(l)
 }
 
-/// The configured API token, else `GPUQ_TOKEN`, else a fresh random token for loopback use.
-fn effective_api_token(api: &crate::config::Api) -> String {
-    if let Some(t) = api.token.as_deref().filter(|t| !t.is_empty()) {
-        return t.to_owned();
-    }
-    if let Ok(t) = std::env::var("GPUQ_TOKEN") {
-        let t = t.trim();
-        if !t.is_empty() && t.bytes().all(|b| b.is_ascii_graphic()) {
-            return t.to_owned();
-        }
-    }
-    uuid::Uuid::new_v4().simple().to_string()
-}
-
-/// Best-effort write of the effective token for local clients (mode 0600 on Unix).
-fn save_api_token(token: &str) {
-    let Some(path) = crate::config::api_token_path() else {
-        return;
-    };
-    let write = || -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&path)?;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-            file.write_all(token.as_bytes())?;
-            file.write_all(b"\n")?;
-            Ok(())
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::write(&path, format!("{token}\n"))
-        }
-    };
-    if let Err(e) = write() {
-        tracing::warn!("api: cannot write token file {}: {e}", path.display());
-    }
-}
-
 /// Resolves once `rx` holds true (or the sender is gone).
 async fn stopped(mut rx: watch::Receiver<bool>) {
     let _ = rx.wait_for(|v| *v).await;
@@ -457,8 +409,8 @@ async fn serve(cfg: Config, path: Option<&Path>) -> Result<(), String> {
         _ => Some(bind("gate", &cfg.gate.host, cfg.gate.port).await?),
     };
     let api_listener = bind("api", &cfg.api.host, cfg.api.port).await?;
-    let api_token = effective_api_token(&cfg.api);
-    save_api_token(&api_token);
+    let (api_token, token_source) = crate::config::token::for_daemon(&cfg.api)?;
+    tracing::info!("api: clients authenticate with the token from {token_source}");
 
     let desktop_probe = cards
         .iter()

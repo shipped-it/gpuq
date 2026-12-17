@@ -588,26 +588,93 @@ async fn check_config_notes_when_any_is_unavailable() {
     assert!(d.out.contains("--card any"), "{}", d.out);
 }
 
+/// The config of `setup` with `[api] token = ...` replaced by `api` (e.g. nothing, or a
+/// `token_file` line).
+fn config_with_api_token(setup: &Setup, backend_url: &str, api: &str) -> PathBuf {
+    let p = setup.config(backend_url, "");
+    let text = std::fs::read_to_string(&p).unwrap();
+    let text = text.replace(&format!("token = \"{API_TOKEN}\""), api);
+    std::fs::write(&p, text).unwrap();
+    p
+}
+
+fn mode(p: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
 #[tokio::test]
-async fn daemon_writes_token_file_for_clients_without_env() {
+async fn daemon_keeps_a_generated_token_for_clients_of_its_user() {
     let fake = FakeLlamaSwap::start().await;
     let setup = Setup::new();
-    let cfg = setup.config(&fake.url(), "");
+    let cfg = config_with_api_token(&setup, &fake.url(), "");
     let daemon = Daemon::start(&setup, &cfg).await;
     let token_file = setup.dir.path().join("gpuq/api-token");
-    let saved = std::fs::read_to_string(&token_file).unwrap();
-    assert_eq!(saved.trim(), API_TOKEN);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&token_file).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-    }
+    let first = std::fs::read_to_string(&token_file).unwrap();
+    assert_eq!(first.trim().len(), 32, "{first:?}");
+    assert_eq!(mode(&token_file), 0o600);
+    // A client of the same user finds it without GPUQ_TOKEN.
     let mut cmd = daemon.cli(&["run", "--vram", "1G", "--", "true"]);
     cmd.env_remove("GPUQ_TOKEN");
     let d = finish(cmd.spawn().unwrap()).await;
     assert_eq!(d.rc, 0, "{}", d.err);
+    // A wrong token is refused, and the client says where its token came from.
+    let mut cmd = daemon.cli(&["release", "nothing"]);
+    cmd.env("GPUQ_TOKEN", "wrong");
+    let d = finish(cmd.spawn().unwrap()).await;
+    assert_ne!(d.rc, 0);
+    assert!(
+        d.err.contains("unauthorized") && d.err.contains("GPUQ_TOKEN was refused"),
+        "{}",
+        d.err
+    );
     assert_eq!(daemon.terminate().await, 0);
+    // The token survives a restart.
+    let daemon = Daemon::start(&setup, &cfg).await;
+    assert_eq!(std::fs::read_to_string(&token_file).unwrap(), first);
+    assert_eq!(daemon.terminate().await, 0);
+}
+
+#[tokio::test]
+async fn daemon_creates_a_group_readable_token_file() {
+    let fake = FakeLlamaSwap::start().await;
+    let setup = Setup::new();
+    let shared = setup.dir.path().join("shared/api-token");
+    let line = format!("token_file = \"{}\"", shared.display());
+    let cfg = config_with_api_token(&setup, &fake.url(), &line);
+    let daemon = Daemon::start(&setup, &cfg).await;
+    let token = std::fs::read_to_string(&shared).unwrap();
+    assert_eq!(mode(&shared), 0o640);
+    assert!(!setup.dir.path().join("gpuq/api-token").exists());
+    let mut cmd = daemon.cli(&["run", "--vram", "1G", "--", "true"]);
+    cmd.env("GPUQ_TOKEN", token.trim());
+    let d = finish(cmd.spawn().unwrap()).await;
+    assert_eq!(d.rc, 0, "{}", d.err);
+    assert_eq!(daemon.terminate().await, 0);
+    // A token file the admin wrote is used as it is.
+    std::fs::write(&shared, "admin-chosen\n").unwrap();
+    let daemon = Daemon::start(&setup, &cfg).await;
+    let mut cmd = daemon.cli(&["run", "--vram", "1G", "--", "true"]);
+    cmd.env("GPUQ_TOKEN", "admin-chosen");
+    let d = finish(cmd.spawn().unwrap()).await;
+    assert_eq!(d.rc, 0, "{}", d.err);
+    assert_eq!(daemon.terminate().await, 0);
+}
+
+#[tokio::test]
+async fn daemon_without_a_token_or_a_state_dir_refuses_to_start() {
+    let fake = FakeLlamaSwap::start().await;
+    let setup = Setup::new();
+    let cfg = config_with_api_token(&setup, &fake.url(), "");
+    let mut cmd = gpuq(&["daemon", "-c", cfg.to_str().unwrap()]);
+    cmd.env_remove("HOME").env_remove("XDG_STATE_HOME");
+    let d = finish(cmd.spawn().unwrap()).await;
+    assert_ne!(d.rc, 0);
+    assert!(
+        d.err.contains("XDG_STATE_HOME") && d.err.contains("token_file"),
+        "{}",
+        d.err
+    );
 }
 
 #[tokio::test]

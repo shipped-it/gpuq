@@ -12,6 +12,8 @@ use serde_json::Value;
 use tokio::net::TcpStream;
 use tokio::task::AbortHandle;
 
+use crate::config::token;
+
 #[derive(Debug)]
 pub enum ClientError {
     /// Nothing is listening: gpuq is not running.
@@ -114,37 +116,34 @@ fn error_text(status: StatusCode, body: &str) -> String {
     format!("gpuq refused the request ({status}): {msg}")
 }
 
-/// `GPUQ_TOKEN`, else the daemon's client token file, else `[api].token` from the config.
-fn auth_token() -> Option<String> {
-    if let Ok(t) = std::env::var("GPUQ_TOKEN") {
-        let t = t.trim();
-        if !t.is_empty() && t.bytes().all(|b| b.is_ascii_graphic()) {
-            return Some(t.to_owned());
-        }
-    }
-    if let Some(path) = crate::config::api_token_path() {
-        if let Ok(t) = std::fs::read_to_string(path) {
-            let t = t.trim();
-            if !t.is_empty() {
-                return Some(t.to_owned());
-            }
-        }
-    }
-    crate::config::Config::load(None)
-        .ok()
-        .and_then(|c| c.api.token)
-        .map(|t| t.trim().to_owned())
-        .filter(|t| !t.is_empty())
+/// The API token to send, looked up like the daemon does (see [`crate::config::token`]),
+/// with the config from the default locations.
+fn token() -> token::Found {
+    let cfg = crate::config::Config::load(None).ok();
+    token::for_client(cfg.as_ref().map(|c| &c.api))
 }
 
-fn add_auth(mut req: Request<Full<Bytes>>) -> Result<Request<Full<Bytes>>, ClientError> {
-    if let Some(token) = auth_token() {
-        let value = format!("Bearer {token}");
-        let value = hyper::header::HeaderValue::from_str(&value)
-            .map_err(|e| ClientError::Other(format!("bad API token: {e}")))?;
+/// Add the token, if one is found; the lookup comes back for the 401 hint.
+fn add_auth(
+    mut req: Request<Full<Bytes>>,
+) -> Result<(Request<Full<Bytes>>, token::Found), ClientError> {
+    let found = token();
+    if let Some((t, src)) = &found.token {
+        let value = hyper::header::HeaderValue::from_str(&format!("Bearer {t}"))
+            .map_err(|e| ClientError::Other(format!("bad API token from {src}: {e}")))?;
         req.headers_mut().insert(AUTHORIZATION, value);
     }
-    Ok(req)
+    Ok((req, found))
+}
+
+/// The refusal text, with where the token came from (or why there is none) on a 401.
+fn refused(status: StatusCode, body: &str, found: &token::Found) -> String {
+    let text = error_text(status, body);
+    if status == StatusCode::UNAUTHORIZED {
+        format!("{text} ({})", found.hint())
+    } else {
+        text
+    }
 }
 
 pub async fn get_json(addr: &str, path: &str) -> Result<Value, ClientError> {
@@ -152,11 +151,13 @@ pub async fn get_json(addr: &str, path: &str) -> Result<Value, ClientError> {
         .header(HOST, addr)
         .body(Full::new(Bytes::new()))
         .map_err(|e| ClientError::Other(e.to_string()))?;
+    // Read-only routes need the token only when gpuq listens beyond loopback.
+    let (req, found) = add_auth(req)?;
     let resp = send(addr, req).await?;
     let status = resp.status;
     let text = read_all(resp).await;
     if status != StatusCode::OK {
-        return Err(ClientError::Refused(error_text(status, &text)));
+        return Err(ClientError::Refused(refused(status, &text, &found)));
     }
     serde_json::from_str(&text).map_err(|e| ClientError::Other(format!("bad reply: {e}")))
 }
@@ -172,13 +173,20 @@ pub async fn post_json(
         .header(CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(body.to_string())))
         .map_err(|e| ClientError::Other(e.to_string()))?;
-    let req = add_auth(req)?;
+    let (req, found) = add_auth(req)?;
     let resp = send(addr, req).await?;
     let status = resp.status;
     let text = read_all(resp).await;
-    match serde_json::from_str(&text) {
-        Ok(v) => Ok((status, v)),
-        Err(_) => Err(ClientError::Refused(error_text(status, &text))),
+    match serde_json::from_str::<Value>(&text) {
+        Ok(mut v) => {
+            if status == StatusCode::UNAUTHORIZED {
+                if let Some(e) = v.get("error").and_then(Value::as_str) {
+                    v["error"] = Value::from(format!("{e} ({})", found.hint()));
+                }
+            }
+            Ok((status, v))
+        }
+        Err(_) => Err(ClientError::Refused(refused(status, &text, &found))),
     }
 }
 
@@ -195,12 +203,12 @@ impl LeaseStream {
             .header(CONTENT_TYPE, "application/json")
             .body(Full::new(Bytes::from(body.to_string())))
             .map_err(|e| ClientError::Other(e.to_string()))?;
-        let req = add_auth(req)?;
+        let (req, found) = add_auth(req)?;
         let resp = send(addr, req).await?;
         if resp.status != StatusCode::OK {
             let status = resp.status;
             let text = read_all(resp).await;
-            return Err(ClientError::Refused(error_text(status, &text)));
+            return Err(ClientError::Refused(refused(status, &text, &found)));
         }
         Ok(LeaseStream {
             resp,
