@@ -19,6 +19,8 @@ use serde_json::{json, Value};
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout, Instant};
 
+const API_TOKEN: &str = "daemon-test-token";
+
 struct Out {
     rc: i32,
     out: String,
@@ -51,6 +53,7 @@ fn gpuq(args: &[&str]) -> Command {
     cmd.args(args)
         .env_remove("NOTIFY_SOCKET")
         .env_remove("GPUQ_API")
+        .env_remove("GPUQ_TOKEN")
         .env_remove("GPUQ_LOG")
         .env_remove("RUST_LOG")
         .stdin(Stdio::null())
@@ -116,6 +119,7 @@ backend = "{backend_url}"
 
 [api]
 port = {api}
+token = "{token}"
 
 [gpu]
 vendor = "command"
@@ -133,6 +137,7 @@ resume_grace_s = 0.1
 "#,
             gate = self.gate_port,
             api = self.api_port,
+            token = API_TOKEN,
             probe = self.probe_script().display(),
             models = models.display(),
         );
@@ -150,6 +155,7 @@ struct Daemon {
     child: Child,
     api: String,
     gate: String,
+    state: PathBuf,
 }
 
 impl Daemon {
@@ -159,6 +165,7 @@ impl Daemon {
 
     async fn start_with(setup: &Setup, config: &Path, env: &[(&str, &Path)]) -> Daemon {
         let mut cmd = gpuq(&["daemon", "-c", config.to_str().unwrap()]);
+        cmd.env("XDG_STATE_HOME", setup.dir.path());
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -167,6 +174,7 @@ impl Daemon {
             child,
             api: setup.api(),
             gate: format!("127.0.0.1:{}", setup.gate_port),
+            state: setup.dir.path().to_path_buf(),
         };
         d.wait_healthy().await;
         d
@@ -197,7 +205,9 @@ impl Daemon {
 
     fn cli(&self, args: &[&str]) -> Command {
         let mut cmd = gpuq(args);
-        cmd.env("GPUQ_API", &self.api);
+        cmd.env("GPUQ_API", &self.api)
+            .env("GPUQ_TOKEN", API_TOKEN)
+            .env("XDG_STATE_HOME", &self.state);
         cmd
     }
 
@@ -495,6 +505,7 @@ backend = "{backend_url}"
 
 [api]
 port = {api}
+token = "{token}"
 
 [gpu]
 driver_settle_s = 0.05
@@ -519,6 +530,7 @@ reload_when_idle = false
 "#,
             gate = self.gate_port,
             api = self.api_port,
+            token = API_TOKEN,
             p0 = p0.display(),
             p1 = p1.display(),
             models = models.display(),
@@ -574,6 +586,28 @@ async fn check_config_notes_when_any_is_unavailable() {
     let d = run_cli(&["check-config", "-c", cfg.to_str().unwrap()]).await;
     assert_eq!(d.rc, 0, "{}", d.err);
     assert!(d.out.contains("--card any"), "{}", d.out);
+}
+
+#[tokio::test]
+async fn daemon_writes_token_file_for_clients_without_env() {
+    let fake = FakeLlamaSwap::start().await;
+    let setup = Setup::new();
+    let cfg = setup.config(&fake.url(), "");
+    let daemon = Daemon::start(&setup, &cfg).await;
+    let token_file = setup.dir.path().join("gpuq/api-token");
+    let saved = std::fs::read_to_string(&token_file).unwrap();
+    assert_eq!(saved.trim(), API_TOKEN);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&token_file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let mut cmd = daemon.cli(&["run", "--vram", "1G", "--", "true"]);
+    cmd.env_remove("GPUQ_TOKEN");
+    let d = finish(cmd.spawn().unwrap()).await;
+    assert_eq!(d.rc, 0, "{}", d.err);
+    assert_eq!(daemon.terminate().await, 0);
 }
 
 #[tokio::test]

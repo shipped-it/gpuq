@@ -12,10 +12,12 @@ port = 8080
 backend = "http://127.0.0.1:8081"
 
 [api]
-# Control API used by the `gpuq` CLI and by lease clients. Keep it on loopback: anyone who
-# can reach it can take the card.
+# Control API used by the `gpuq` CLI and by lease clients. Keep it on loopback: mutating
+# routes require a token (below, or $GPUQ_TOKEN, or a generated one in
+# $XDG_STATE_HOME/gpuq/api-token). A non-loopback host requires a token.
 host = "127.0.0.1"
 port = 9390
+# token = "..."            # Authorization: Bearer <token> for mutating routes
 
 [gpu]
 # With nothing else set, gpuq detects every AMD and NVIDIA GPU and manages all of them,

@@ -5,7 +5,7 @@
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper::header::{CONTENT_TYPE, HOST};
+use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
 use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
@@ -114,6 +114,39 @@ fn error_text(status: StatusCode, body: &str) -> String {
     format!("gpuq refused the request ({status}): {msg}")
 }
 
+/// `GPUQ_TOKEN`, else the daemon's client token file, else `[api].token` from the config.
+fn auth_token() -> Option<String> {
+    if let Ok(t) = std::env::var("GPUQ_TOKEN") {
+        let t = t.trim();
+        if !t.is_empty() && t.bytes().all(|b| b.is_ascii_graphic()) {
+            return Some(t.to_owned());
+        }
+    }
+    if let Some(path) = crate::config::api_token_path() {
+        if let Ok(t) = std::fs::read_to_string(path) {
+            let t = t.trim();
+            if !t.is_empty() {
+                return Some(t.to_owned());
+            }
+        }
+    }
+    crate::config::Config::load(None)
+        .ok()
+        .and_then(|c| c.api.token)
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+}
+
+fn add_auth(mut req: Request<Full<Bytes>>) -> Result<Request<Full<Bytes>>, ClientError> {
+    if let Some(token) = auth_token() {
+        let value = format!("Bearer {token}");
+        let value = hyper::header::HeaderValue::from_str(&value)
+            .map_err(|e| ClientError::Other(format!("bad API token: {e}")))?;
+        req.headers_mut().insert(AUTHORIZATION, value);
+    }
+    Ok(req)
+}
+
 pub async fn get_json(addr: &str, path: &str) -> Result<Value, ClientError> {
     let req = Request::get(path)
         .header(HOST, addr)
@@ -139,6 +172,7 @@ pub async fn post_json(
         .header(CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(body.to_string())))
         .map_err(|e| ClientError::Other(e.to_string()))?;
+    let req = add_auth(req)?;
     let resp = send(addr, req).await?;
     let status = resp.status;
     let text = read_all(resp).await;
@@ -161,6 +195,7 @@ impl LeaseStream {
             .header(CONTENT_TYPE, "application/json")
             .body(Full::new(Bytes::from(body.to_string())))
             .map_err(|e| ClientError::Other(e.to_string()))?;
+        let req = add_auth(req)?;
         let resp = send(addr, req).await?;
         if resp.status != StatusCode::OK {
             let status = resp.status;

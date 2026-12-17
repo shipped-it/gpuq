@@ -157,6 +157,9 @@ impl Default for Gate {
 pub struct Api {
     pub host: String,
     pub port: u16,
+    /// Bearer token required by mutating API routes. Absent on loopback makes the daemon
+    /// generate one in the client token file; non-loopback binding requires it.
+    pub token: Option<String>,
     /// Keep per-class queue wait statistics and show them in `status` (off by default).
     pub wait_stats: bool,
     /// Prefix for the on-demand `/procs` scan of other users' processes, e.g.
@@ -172,14 +175,23 @@ impl Api {
         if let Some(p) = &self.holds_file {
             return Some(p.clone());
         }
-        let env = |k: &str| {
-            std::env::var_os(k)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        };
-        let dir = env("XDG_STATE_HOME").or_else(|| env("HOME").map(|h| h.join(".local/state")))?;
+        let dir = state_dir()?;
         Some(dir.join("gpuq/holds.json"))
     }
+}
+
+/// Where the daemon writes its API token for clients that do not set `GPUQ_TOKEN`.
+pub fn api_token_path() -> Option<PathBuf> {
+    Some(state_dir()?.join("gpuq/api-token"))
+}
+
+fn state_dir() -> Option<PathBuf> {
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    env("XDG_STATE_HOME").or_else(|| env("HOME").map(|h| h.join(".local/state")))
 }
 
 impl Default for Api {
@@ -187,6 +199,7 @@ impl Default for Api {
         Api {
             host: "127.0.0.1".into(),
             port: 9390,
+            token: None,
             wait_stats: false,
             procs_elevate: Vec::new(),
             holds_file: None,
@@ -582,6 +595,20 @@ impl Config {
         if self.api.port == 0 {
             p.push("api.port must be non-zero".into());
         }
+        let mut has_token = false;
+        match self.api.token.as_deref() {
+            Some(t) if !t.is_empty() && t.bytes().all(|b| b.is_ascii_graphic()) => {
+                has_token = true;
+            }
+            Some(_) => p.push("api.token must be non-empty printable ASCII without spaces".into()),
+            None => {}
+        }
+        if !is_loopback_host(&self.api.host) && !has_token {
+            p.push(format!(
+                "api.host {:?} is not loopback; set api.token or bind to 127.0.0.1",
+                self.api.host
+            ));
+        }
         if !is_http_url(&self.gate.backend) {
             p.push(format!(
                 "gate.backend must be an http(s) URL, not {:?}",
@@ -975,4 +1002,14 @@ fn is_http_url(u: &str) -> bool {
 
 fn is_wildcard(host: &str) -> bool {
     matches!(host, "*" | "0.0.0.0" | "::" | "[::]")
+}
+
+/// True for loopback names/IPs (`localhost`, `127.0.0.0/8`, `::1`).
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
 }

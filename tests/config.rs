@@ -45,6 +45,31 @@ fn file_values_override_and_tables_merge() {
 }
 
 #[test]
+fn api_token_and_loopback_binding_are_validated() {
+    let cfg = parse("[api]\ntoken = \"s3cret\"\n").unwrap();
+    assert_eq!(cfg.api.token.as_deref(), Some("s3cret"));
+    for host in ["127.0.0.1", "127.0.0.2", "::1", "localhost"] {
+        assert!(
+            parse(&format!("[api]\nhost = \"{host}\"\n")).is_ok(),
+            "{host}"
+        );
+    }
+    for host in ["0.0.0.0", "*", "::", "192.168.1.5"] {
+        let msg = err_text(&format!("[api]\nhost = \"{host}\"\n"));
+        assert!(
+            msg.contains("api.host") && msg.contains("api.token"),
+            "{host}: {msg}"
+        );
+        assert!(
+            parse(&format!("[api]\nhost = \"{host}\"\ntoken = \"secret\"\n")).is_ok(),
+            "{host}"
+        );
+    }
+    assert!(err_text("[api]\ntoken = \"has space\"\n").contains("api.token"));
+    assert!(err_text("[api]\ntoken = \"\"\n").contains("api.token"));
+}
+
+#[test]
 fn user_classes_can_override_default_priorities() {
     let cfg = parse("[classes]\nbatch = 9\n").unwrap();
     assert_eq!(cfg.classes["batch"], 9);

@@ -8,6 +8,26 @@ long as its HTTP connection.** Open a request, wait for `granted`, do your work,
 connection to release. If your process dies, the connection drops and gpuq frees the card.
 There is no release call and nothing to clean up.
 
+## Authentication
+
+Read-only `GET` routes (`/status`, `/healthz`, `/procs`, `/desktop`) stay open on loopback.
+Every mutating route (`POST /lease`, `/release`, `/hold`, `/reload`, `/desktop/release`,
+`/desktop/restore`) requires:
+
+- `Authorization: Bearer <token>`. The token is `[api] token` from the daemon config, or
+  `GPUQ_TOKEN`; when neither is set on loopback the daemon generates one. The daemon writes
+  the effective token to `$XDG_STATE_HOME/gpuq/api-token` (else
+  `~/.local/state/gpuq/api-token`, mode `0600`). The `gpuq` CLI and `gpuq top` read
+  `GPUQ_TOKEN`, then that file, then `[api].token` from the default config paths
+  automatically.
+- `Content-Type: application/json` (a charset parameter is allowed).
+- A loopback `Host` header matching the daemon binding, and, when `Origin` is present,
+  `Origin: http://<Host>` exactly. Cross-origin simple POSTs are refused before the body is
+  read.
+
+Missing or invalid tokens get `401`, bad `Host`/`Origin` gets `403`, and any other
+`Content-Type` gets `415`. `[api] host` may only be non-loopback when `token` is configured.
+
 ## POST /lease
 
 Body: a JSON object (at most 64 KiB). Every field is optional.
@@ -90,8 +110,11 @@ Unknown path: 404. Wrong method: 405. Arbiter stopped: 503.
 ## curl
 
 ```sh
+export GPUQ_TOKEN=...   # or let gpuq read its client token file
+
 # Wait for the card, hold it until Ctrl-C
 curl -N -X POST http://127.0.0.1:9390/lease \
+  -H "Authorization: Bearer $GPUQ_TOKEN" -H 'Content-Type: application/json' \
   -d '{"class":"batch","vram":"8G","yieldable":true,"name":"my-job"}'
 # {"event":"queued"}
 # {"event":"granted","id":"L3f2a1-3","card":"gpu0","cards":["gpu0"],"env":{},"yield_signal":"SIGUSR1"}
@@ -100,10 +123,12 @@ curl -N -X POST http://127.0.0.1:9390/lease \
 
 # Two cards at once, 12 GiB on each
 curl -N -X POST http://127.0.0.1:9390/lease \
+  -H "Authorization: Bearer $GPUQ_TOKEN" -H 'Content-Type: application/json' \
   -d '{"class":"batch","vram":"12G","cards":["gpu0","gpu1"],"name":"train"}'
 # {"event":"granted","id":"L3f2a1-4","card":"gpu0,gpu1","cards":["gpu0","gpu1"],
 #  "env":{"CUDA_VISIBLE_DEVICES":"GPU-a,GPU-b"},"yield_signal":"SIGUSR1"}
 
+# GET routes need no token on loopback
 curl -s http://127.0.0.1:9390/status
 ```
 
@@ -115,11 +140,15 @@ Standard library only. It waits for the card, runs work in steps, and stops clea
 yield.
 
 ```python
-import http.client, json, threading
+import http.client, json, os, threading
 
 def run_with_lease(work_step, body):
     conn = http.client.HTTPConnection("127.0.0.1", 9390)
-    conn.request("POST", "/lease", json.dumps(body))
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + os.environ["GPUQ_TOKEN"],
+    }
+    conn.request("POST", "/lease", json.dumps(body), headers)
     resp = conn.getresponse()                  # headers arrive immediately
     granted, yield_now = threading.Event(), threading.Event()
 

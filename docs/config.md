@@ -29,12 +29,16 @@ The reverse proxy in front of the LLM server.
 ## [api]
 
 The control API used by the `gpuq` CLI and by lease clients (see `lease-api.md`). Keep it on
-loopback: anyone who can reach it can take the card.
+loopback. Mutating routes require an API token and `Content-Type: application/json`, and
+reject unexpected `Host`/`Origin` headers so web pages cannot submit cross-origin POSTs to
+loopback. Read-only GET routes stay open on loopback. A non-loopback `host` is refused unless
+`token` is set.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `host` | `"127.0.0.1"` | Listen address. |
+| `host` | `"127.0.0.1"` | Listen address. Non-loopback values require `token`. |
 | `port` | `9390` | Listen port. CLI: `--api HOST:PORT` or env `GPUQ_API`. |
+| `token` | none | Bearer token for mutating API routes (`Authorization: Bearer ...`). Required for a non-loopback `host`. The daemon takes this token, else `GPUQ_TOKEN`, else generates a random one on loopback, and writes the effective token to `$XDG_STATE_HOME/gpuq/api-token` (else `~/.local/state/gpuq/api-token`) with mode `0600`. The `gpuq` CLI and `gpuq top` pick up `GPUQ_TOKEN`, then that file, then `[api].token` from the default config paths automatically. |
 | `wait_stats` | `false` | Keep per-class queue wait statistics (count, mean, max, last, waits past `max_wait`) and show them in `status`. Costs nothing while off. |
 | `holds_file` | `$XDG_STATE_HOME/gpuq/holds.json` | Where `gpuq hold --until-release` and `gpuq hold -- CMD` holds are kept, so they survive a gpuq restart (a hold whose process is gone is dropped). |
 | `procs_elevate` | `[]` | Prefix for the on-demand `gpuq procs` scan, e.g. `["sudo", "-n"]`, to see other users' processes. Empty: gpuq scans as its own user. Nothing is scanned until asked. |

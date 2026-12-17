@@ -294,6 +294,8 @@ async fn unknown_card_is_a_400_listing_the_known_ones() {
     let (api, _) = TestApi::start_two_cards(&[], &[], PING).await;
     let r = client()
         .post(api.url("/lease"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Content-Type", "application/json")
         .body(json!({"card": "x"}).to_string())
         .send()
         .await
@@ -309,6 +311,8 @@ async fn any_without_a_steerable_card_is_a_400() {
     let (two, _) = TestApi::start_two_cards(&[], &[], PING).await;
     let r = client()
         .post(two.url("/lease"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Content-Type", "application/json")
         .body(json!({"card": "any"}).to_string())
         .send()
         .await
@@ -511,6 +515,164 @@ async fn status_json_has_schema_and_version() {
         .unwrap()
         .starts_with(env!("CARGO_PKG_VERSION")));
     assert!(v.get("wait_stats").is_none(), "wait stats are opt-in");
+}
+
+#[tokio::test]
+async fn mutating_routes_require_token() {
+    let api = api().await;
+    for path in [
+        "/lease",
+        "/release",
+        "/hold",
+        "/reload",
+        "/desktop/release",
+        "/desktop/restore",
+    ] {
+        let r = client()
+            .post(api.url(path))
+            .header("Content-Type", "application/json")
+            .body(json!({"vram_mib": 1000, "name": "unauth"}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401, "{path}");
+        let v: Value = r.json().await.unwrap();
+        assert!(
+            v["error"].as_str().unwrap().contains("unauthorized"),
+            "{path}: {v}"
+        );
+    }
+    // A wrong token is rejected the same way.
+    let r = client()
+        .post(api.url("/lease"))
+        .header("Authorization", "Bearer wrong-token")
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    let st = api.rig.status().await;
+    assert!(st.leases.is_empty() && st.queue.is_empty(), "{st:?}");
+}
+
+#[tokio::test]
+async fn cross_origin_simple_post_is_rejected() {
+    let api = api().await;
+    // A malicious page sending a simple cross-origin POST with valid JSON: rejected by Origin.
+    let r = client()
+        .post(api.url("/lease"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Content-Type", "application/json")
+        .header("Origin", "http://evil.example")
+        .body(json!({"vram_mib": 1000, "name": "evil"}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    let v: Value = r.json().await.unwrap();
+    assert!(v["error"].as_str().unwrap().contains("cross-origin"), "{v}");
+    // A browser simple POST (text/plain, no token) is rejected before the body is read.
+    let r = client()
+        .post(api.url("/release"))
+        .header("Content-Type", "text/plain")
+        .header("Origin", "http://evil.example")
+        .body(r#"{"id":"anything"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    // A null Origin and a rebinding Host/Origin are rejected too.
+    for origin in ["null", "http://evil.example"] {
+        let r = client()
+            .post(api.url("/lease"))
+            .header("Host", "evil.example")
+            .header("Origin", origin)
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .header("Content-Type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "{origin}");
+    }
+    let st = api.rig.status().await;
+    assert!(st.leases.is_empty() && st.queue.is_empty(), "{st:?}");
+    // A same-origin request with a matching Origin is accepted.
+    let r = client()
+        .post(api.url("/lease"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Content-Type", "application/json")
+        .header("Origin", format!("http://{}", api.addr))
+        .body(json!({"vram_mib": 1000, "name": "same-origin"}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    drop(r);
+    assert!(status_within(&api.rig, PING * 3, |s| s.leases.is_empty()).await);
+}
+
+#[tokio::test]
+async fn mutating_routes_require_json_content_type() {
+    let api = api().await;
+    for content_type in [
+        None,
+        Some("text/plain"),
+        Some("application/x-www-form-urlencoded"),
+    ] {
+        let mut req = client()
+            .post(api.url("/lease"))
+            .header("Authorization", format!("Bearer {TOKEN}"));
+        if let Some(ct) = content_type {
+            req = req.header("Content-Type", ct);
+        }
+        let r = req
+            .body(json!({"vram_mib": 1000}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 415, "{content_type:?}");
+        let v: Value = r.json().await.unwrap();
+        assert!(
+            v["error"].as_str().unwrap().contains("Content-Type"),
+            "{content_type:?}: {v}"
+        );
+    }
+    assert!(api.rig.status().await.leases.is_empty());
+    // JSON with a charset parameter is fine.
+    let r = client()
+        .post(api.url("/lease"))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Content-Type", "application/json; charset=utf-8")
+        .body(json!({"vram_mib": 1000}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    drop(r);
+}
+
+#[tokio::test]
+async fn client_with_token_flows_still_granted() {
+    let api = api().await;
+    let mut ev = api
+        .lease_ok(json!({"vram_mib": 1000, "name": "with-token"}))
+        .await;
+    ev.granted().await;
+    let (status, body) = api.post("/release", json!({"id": "with-token"})).await;
+    assert_eq!(status, 200, "{body}");
+    ev.until("revoked").await;
+    assert!(status_within(&api.rig, PING * 3, |s| s.leases.is_empty()).await);
+}
+
+#[tokio::test]
+async fn get_status_and_healthz_need_no_token() {
+    let api = api().await;
+    for path in ["/status", "/healthz"] {
+        let r = client().get(api.url(path)).send().await.unwrap();
+        assert_eq!(r.status(), 200, "{path}");
+    }
 }
 
 #[tokio::test]
