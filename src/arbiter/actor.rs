@@ -269,10 +269,20 @@ async fn unload_steps(
     }
     env.backend.unload_all().await?;
     let deadline = started + env.t.settle_timeout;
-    while Instant::now() < deadline && !env.backend.loaded_gpu_models().await?.is_empty() {
+    loop {
+        let remaining = env.backend.loaded_gpu_models().await?;
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(BackendError::Failed(format!(
+                "models still loaded after {:.1}s: {}",
+                env.t.settle_timeout.as_secs_f64(),
+                remaining.join(", ")
+            )));
+        }
         sleep(Duration::from_secs(1)).await;
     }
-    Ok(())
 }
 
 /// Don't reload a card-filling model while a finished job still holds VRAM: it would spill
