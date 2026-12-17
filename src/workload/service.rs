@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 Martin Dolez
+// Copyright (C) 2026 spunwave
 
 //! Start, stop and check a GPU service: a systemd unit, a container, plain commands, or a
 //! server that unloads and loads its model through HTTP calls.

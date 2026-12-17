@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 Martin Dolez
+// Copyright (C) 2026 spunwave
 
 //! `[desktop]`: free the VRAM the graphical desktop holds on a card, by moving the desktop
 //! to another card or stopping it, and undo that later.

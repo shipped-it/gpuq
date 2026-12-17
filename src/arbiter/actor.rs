@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 Martin Dolez
+// Copyright (C) 2026 spunwave
 
 //! The arbiter task: owns all scheduling state and changes it only in response to messages.
 //!

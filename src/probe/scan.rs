@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 Martin Dolez
+// Copyright (C) 2026 spunwave
 
 //! Find every GPU on the machine, and the device string that points a program at each one.
 //!

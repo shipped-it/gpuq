@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 Martin Dolez
+// Copyright (C) 2026 spunwave
 
 //! Escape hatch for any vendor: a configured command prints the numbers.
 

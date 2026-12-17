@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 Martin Dolez
+// Copyright (C) 2026 spunwave
 
 //! The desktop: free the VRAM the graphical session holds on a card while something needs it,
 //! and give the desktop back afterwards. `[desktop] policy` picks how:

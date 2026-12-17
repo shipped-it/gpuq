@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 Martin Dolez
+// Copyright (C) 2026 spunwave
 
 //! `wake_on_input`: notice key presses at the seat. One thread per input device reads its
 //! events and keeps the time of the last key press; the keys themselves are dropped. Devices

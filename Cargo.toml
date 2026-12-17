@@ -62,7 +62,7 @@ strip = true
 
 [package.metadata.deb]
 maintainer = "Martin Dolez <martin@dolez.fr>"
-copyright = "2026 Martin Dolez"
+copyright = "2026 spunwave"
 section = "utils"
 priority = "optional"
 extended-description = """\

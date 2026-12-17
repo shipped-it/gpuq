@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 Martin Dolez
+// Copyright (C) 2026 spunwave
 
 //! Holds the daemon keeps for an owner (`gpuq hold --until-release`, `gpuq hold -- CMD`) and
 //! the class fields an exclusive class uses: evict, unload_llm, deny, on_hold/on_release.

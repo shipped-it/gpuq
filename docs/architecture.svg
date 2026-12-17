@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
-<!-- Copyright (C) 2026 Martin Dolez -->
+<!-- Copyright (C) 2026 spunwave -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 520" role="img" aria-labelledby="title desc">
   <title id="title">gpuq architecture</title>
   <desc id="desc">Clients send jobs and requests to the gate and control API, which hands them to the arbiter. The arbiter places work on gpu0 and gpu1; the iGPU is excluded. One LLM backend is split over gpu0 and gpu1.</desc>

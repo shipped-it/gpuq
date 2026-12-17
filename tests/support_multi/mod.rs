@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 Martin Dolez
+// Copyright (C) 2026 spunwave
 
 //! Rig for several fake cards. Each card has its own `FakeCard` (VRAM model) and its own probe
 //! with a failure switch; the fake llama-swap is attached to the LLM card only.

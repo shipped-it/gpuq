@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 Martin Dolez
+// Copyright (C) 2026 spunwave
 
 //! Leases the daemon holds for an owner, with no client connection: `gpuq hold --until-release`
 //! (until `gpuq release --owner`) and `gpuq hold -- CMD` (exactly as long as that process

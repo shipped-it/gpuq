@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 Martin Dolez
+// Copyright (C) 2026 spunwave
 
 //! Everything the desktop controller asks of the system, behind [`System`] so the tests can
 //! replace it. The real one runs `systemctl`, `loginctl` and `busctl`, each with a timeout,

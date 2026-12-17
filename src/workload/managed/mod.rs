@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 Martin Dolez
+// Copyright (C) 2026 spunwave
 
 //! Managed GPU services (ComfyUI, an ML server, a TTS server...): gpuq holds a lease for them
 //! while they work, starts and stops them, and can gate their HTTP port.

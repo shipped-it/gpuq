@@ -4,7 +4,7 @@ Upstream-Contact: Martin Dolez <martin@dolez.fr>
 Source: https://github.com/spunwave/gpuq
 
 Files: *
-Copyright: 2026 Martin Dolez
+Copyright: 2026 spunwave
 License: GPL-3+
 
 Files: vendor/*

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 Martin Dolez
+// Copyright (C) 2026 spunwave
 
 //! `hold_other_models`: a class keeps the LLM backend on its model while it works, so a less
 //! important class asking for another model waits instead of making the server swap.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 Martin Dolez
+// Copyright (C) 2026 spunwave
 
 //! When to release and restore the desktop. No I/O: the controller observes the system, hands
 //! the result to [`Machine::step`] and carries out what it returns.
